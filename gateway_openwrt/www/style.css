@@ -158,12 +158,18 @@ body {
 
 .bar-grid {
   display: grid;
-  grid-template-columns: 1.4fr 1.3fr 1.3fr 1.2fr 1.2fr;
-  gap: 20px;
+  grid-template-columns: 1.35fr 1.35fr 1.25fr 1.15fr 1.15fr 1.3fr;
+  gap: 16px;
   align-items: center;
 }
 
-@media (max-width: 1100px) {
+@media (max-width: 1280px) {
+  .bar-grid {
+    grid-template-columns: repeat(3, 1fr);
+  }
+}
+
+@media (max-width: 900px) {
   .bar-grid {
     grid-template-columns: 1fr 1fr;
   }
@@ -252,6 +258,13 @@ body {
   background-color: rgba(90, 113, 148, 0.2);
   color: #a0b5d6;
   border: 1px solid var(--border-subtle);
+}
+
+.badge-unreachable {
+  background-color: rgba(255, 61, 113, 0.16);
+  color: #ff7a9e;
+  border: 1px solid rgba(255, 61, 113, 0.5);
+  box-shadow: 0 0 12px rgba(255, 61, 113, 0.14);
 }
 
 /* RF Metrics Item */
@@ -707,10 +720,114 @@ body {
   border-color: rgba(0, 136, 255, 0.5);
 }
 
+.mx-status-pill.status-timeout {
+  background-color: rgba(255, 61, 113, 0.22);
+  color: #ff6b8b;
+  border-color: rgba(255, 61, 113, 0.6);
+  box-shadow: 0 0 10px rgba(255, 61, 113, 0.2);
+}
+
+.mx-status-pill.status-sleeping {
+  background-color: rgba(255, 171, 0, 0.16);
+  color: var(--accent-amber);
+  border-color: rgba(255, 171, 0, 0.45);
+}
+
 .mx-status-pill.status-error {
   background-color: rgba(255, 23, 68, 0.2);
   color: #ff5252;
   border-color: rgba(255, 23, 68, 0.5);
+}
+
+/* One-Click Reset Timer / Ping Node Button */
+.btn-ping-reset {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  background-color: rgba(0, 229, 255, 0.14);
+  color: var(--accent-cyan);
+  border: 1px solid rgba(0, 229, 255, 0.45);
+  transition: all 0.2s;
+  white-space: nowrap;
+}
+
+.btn-ping-reset:hover {
+  background-color: rgba(0, 229, 255, 0.28);
+  box-shadow: 0 0 12px rgba(0, 229, 255, 0.28);
+  color: #fff;
+}
+
+.btn-ping-reset:active {
+  transform: translateY(1px);
+}
+
+/* Sleep-Aware UI Guard Banner */
+.sleep-guard-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  background-color: rgba(255, 171, 0, 0.11);
+  border: 1px solid rgba(255, 171, 0, 0.42);
+  border-radius: 8px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  color: #ffd180;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.sleep-guard-icon {
+  font-size: 16px;
+  line-height: 1.2;
+}
+
+.sleep-guard-content strong {
+  color: var(--accent-amber);
+}
+
+.mx-progress-wrapper.progress-timeout {
+  border-color: rgba(255, 61, 113, 0.55);
+  background-color: rgba(255, 61, 113, 0.08);
+}
+
+.mx-progress-wrapper.progress-timeout .mx-progress-text,
+.mx-progress-wrapper.progress-timeout .mx-progress-timer {
+  color: #ff6b8b;
+}
+
+.mx-progress-wrapper.progress-timeout progress.mx-progress-bar::-webkit-progress-value {
+  background: linear-gradient(90deg, #ff3d71, #ffab00);
+}
+
+.mx-progress-wrapper.progress-timeout progress.mx-progress-bar::-moz-progress-bar {
+  background: linear-gradient(90deg, #ff3d71, #ffab00);
+}
+
+.alert-status.alert-error {
+  background-color: rgba(255, 61, 113, 0.15);
+  color: #ff6b8b;
+  border-color: rgba(255, 61, 113, 0.45);
+}
+
+.badge-dir.err {
+  background-color: rgba(255, 61, 113, 0.2);
+  color: #ff6b8b;
+}
+
+.text-warning { color: var(--accent-amber) !important; }
+.text-danger { color: #ff6b8b !important; }
+
+button:disabled,
+input:disabled {
+  opacity: 0.48;
+  cursor: not-allowed !important;
+  box-shadow: none !important;
 }
 
 @keyframes pulse-busy {
@@ -853,6 +970,29 @@ progress.mx-progress-bar:indeterminate {
   border-color: var(--border-focus);
 }
 
+.btn-esc {
+  background-color: rgba(255, 107, 139, 0.16);
+  color: #ff8fa3;
+  border-color: rgba(255, 107, 139, 0.5);
+}
+.btn-esc:hover {
+  background-color: rgba(255, 107, 139, 0.3);
+  color: #fff;
+  box-shadow: 0 0 10px rgba(255, 107, 139, 0.25);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 /* Data Grid (Personality & Channels) */
 .mx-data-grid {
   display: grid;
@@ -953,10 +1093,28 @@ progress.mx-progress-bar:indeterminate {
   border-bottom: 1px solid var(--border-subtle);
 }
 
+.term-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 .term-title {
   font-size: 11px;
   font-weight: 700;
   color: var(--text-muted);
+}
+
+.menu-session-pill {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 12px;
+  background-color: rgba(0, 229, 255, 0.15);
+  color: var(--accent-cyan);
+  border: 1px solid rgba(0, 229, 255, 0.4);
+  letter-spacing: 0.3px;
 }
 
 .term-tools {
@@ -978,6 +1136,19 @@ progress.mx-progress-bar:indeterminate {
 .btn-xs:hover {
   color: #fff;
   border-color: var(--border-focus);
+}
+
+.btn-tool-esc {
+  color: #ff8fa3;
+  border-color: rgba(255, 107, 139, 0.45);
+  background-color: rgba(255, 107, 139, 0.12);
+  font-weight: 700;
+}
+
+.btn-tool-esc:hover {
+  background-color: rgba(255, 107, 139, 0.28);
+  color: #fff;
+  border-color: rgba(255, 107, 139, 0.7);
 }
 
 .mx-terminal-display {
@@ -1017,6 +1188,24 @@ progress.mx-progress-bar:indeterminate {
 
 .mx-cmd-input:focus {
   border-color: var(--accent-cyan);
+}
+
+.btn-cmd-esc {
+  padding: 8px 14px;
+  background-color: rgba(255, 107, 139, 0.18);
+  color: #ff8fa3;
+  border: 1px solid rgba(255, 107, 139, 0.55);
+  border-radius: 6px;
+  font-weight: 700;
+  font-size: 13px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.2s;
+}
+
+.btn-cmd-esc:hover {
+  background-color: rgba(255, 107, 139, 0.34);
+  color: #fff;
 }
 
 .btn-cmd-send {
@@ -1099,7 +1288,8 @@ progress.mx-progress-bar:indeterminate {
     gap: 14px;
   }
 
-  .btn-toggle {
+  .btn-toggle,
+  .btn-ping-reset {
     min-height: 48px;
     font-size: 13px;
   }
@@ -1180,6 +1370,12 @@ progress.mx-progress-bar:indeterminate {
     font-size: 16px; /* Prevents iOS auto-zoom on input focus */
     min-height: 46px;
     padding: 8px 10px;
+  }
+
+  .btn-cmd-esc {
+    min-height: 46px;
+    padding: 8px 14px;
+    font-size: 14px;
   }
 
   .btn-cmd-send {

@@ -21,11 +21,13 @@
 #define LORA_PREAMBLE    8
 
 #define SERIAL_BAUD      115200
+#define TURNAROUND_MS    25UL       // 25 ms RX-to-TX turnaround guard (20-30 ms)
 #define RX_BUFFER_MAX    400
 
 static char serialBuf[RX_BUFFER_MAX];
 static uint16_t serialBufIdx = 0;
 static uint8_t currentSF = LORA_DEFAULT_SF;
+static unsigned long lastRxMs = 0;
 
 uint8_t hexNibble(char c) {
   if (c >= '0' && c <= '9') return c - '0';
@@ -54,6 +56,7 @@ void processIncomingLoRa() {
       Serial.print(b, HEX);
     }
     Serial.println();
+    lastRxMs = millis();
   }
 }
 
@@ -61,6 +64,12 @@ void handleTxCommand(const char* hexStr, uint16_t hexLen) {
   if (hexLen % 2 != 0 || hexLen == 0) {
     Serial.println(F("+ERR:INVALID_HEX_LEN"));
     return;
+  }
+
+  // Enforce 25 ms RX-to-TX turnaround guard so peer radio switches cleanly to RX
+  unsigned long sinceRx = millis() - lastRxMs;
+  if (lastRxMs != 0 && sinceRx < TURNAROUND_MS) {
+    delay(TURNAROUND_MS - sinceRx);
   }
 
   uint16_t byteCount = hexLen / 2;

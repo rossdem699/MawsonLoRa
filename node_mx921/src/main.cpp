@@ -69,10 +69,14 @@ static uint8_t g_wake_hour = 0;       // 00:00 UTC/local
 static uint8_t g_duration_min = 60;   // 60 minutes
 static uint8_t g_holdoff_min = 10;    // 10 minutes (600s)
 
-// Power & Watchdog State
+// Power, Collision-Avoidance & Watchdog State
 static volatile uint32_t g_last_activity_ms = 0;
+static volatile uint32_t g_last_serial_data_ms = 0;
+static volatile uint32_t g_sleep_request_sec = 0;
 static volatile bool g_sf_fallback_active = false;
 static volatile uint32_t g_sf_fallback_deadline_ms = 0;
+static uint32_t g_last_rf_rx_ms = 0;
+static uint32_t g_last_rf_tx_ms = 0;
 static uint16_t g_packet_seq = 0;
 
 // Interrupt Service Routine for SX1262 DIO1
@@ -162,6 +166,25 @@ uint8_t getPowerStateFlags() {
     return flags;
 }
 
+// Enforce 25 ms RX-to-TX / inter-burst turnaround guard so both SX1262 & SX1276
+// finish switching modes cleanly and ATmega328P finishes draining UART hex output.
+static void waitTurnaroundGuard() {
+    uint32_t now = millis();
+    if (g_last_rf_rx_ms != 0) {
+        uint32_t since_rx = now - g_last_rf_rx_ms;
+        if (since_rx < LORA_RX_TX_TURNAROUND_MS) {
+            vTaskDelay(pdMS_TO_TICKS(LORA_RX_TX_TURNAROUND_MS - since_rx));
+        }
+    }
+    now = millis();
+    if (g_last_rf_tx_ms != 0) {
+        uint32_t since_tx = now - g_last_rf_tx_ms;
+        if (since_tx < LORA_INTER_CHUNK_GAP_MS) {
+            vTaskDelay(pdMS_TO_TICKS(LORA_INTER_CHUNK_GAP_MS - since_tx));
+        }
+    }
+}
+
 // Send standard ACK / Telemetry packet
 void sendAckPacket(uint8_t cmd_ack, uint8_t status_code, uint8_t target_sf) {
     uint8_t tx_buf[sizeof(mx921_header_t) + sizeof(mx921_ack_payload_t) + sizeof(uint16_t)];
@@ -171,7 +194,7 @@ void sendAckPacket(uint8_t cmd_ack, uint8_t status_code, uint8_t target_sf) {
     hdr->node_id = THIS_NODE_ID;
     hdr->pkt_type = PKT_TYPE_ACK;
     hdr->seq = ++g_packet_seq;
-    hdr->flags = getPowerStateFlags();
+    hdr->flags = (cmd_ack == CMD_ACK_SLEEP_NOTICE) ? 0 : getPowerStateFlags();
 
     mx921_ack_payload_t *ack = (mx921_ack_payload_t *)(tx_buf + sizeof(mx921_header_t));
     ack->cmd_ack = cmd_ack;
@@ -179,9 +202,13 @@ void sendAckPacket(uint8_t cmd_ack, uint8_t status_code, uint8_t target_sf) {
     ack->current_sf = target_sf;
     ack->flags = hdr->flags;
     
-    uint32_t holdoff_total = (uint32_t)g_holdoff_min * 60000UL;
-    uint32_t elapsed = millis() - g_last_activity_ms;
-    ack->holdoff_rem_sec = (elapsed < holdoff_total) ? (uint16_t)((holdoff_total - elapsed) / 1000) : 0;
+    if (cmd_ack == CMD_ACK_SLEEP_NOTICE) {
+        ack->holdoff_rem_sec = 0;
+    } else {
+        uint32_t holdoff_total = (uint32_t)g_holdoff_min * 60000UL;
+        uint32_t elapsed = millis() - g_last_activity_ms;
+        ack->holdoff_rem_sec = (elapsed < holdoff_total) ? (uint16_t)((holdoff_total - elapsed) / 1000) : 0;
+    }
     ack->vbat_mv = 5000;    // 5V USB-C bench test supply
     ack->temp_c_x10 = 215;  // 21.5 C
     
@@ -195,12 +222,14 @@ void sendAckPacket(uint8_t cmd_ack, uint8_t status_code, uint8_t target_sf) {
     tx_buf[payload_and_header_len] = (uint8_t)(crc & 0xFF);
     tx_buf[payload_and_header_len + 1] = (uint8_t)((crc >> 8) & 0xFF);
 
+    waitTurnaroundGuard();
     digitalWrite(PIN_USER_LED, HIGH);
     radio.transmit(tx_buf, payload_and_header_len + 2);
     digitalWrite(PIN_USER_LED, LOW);
     radio.finishTransmit();
     radio.startReceive();
     ulTaskNotifyTake(pdTRUE, 0); // Discard TX_DONE notification
+    g_last_rf_tx_ms = millis();
 }
 
 // Configure SX1262 Spreading Factor
@@ -265,6 +294,7 @@ void RadioTask(void *pvParameters) {
                 if (rx_len >= (sizeof(mx921_header_t) + sizeof(uint16_t)) && rx_len <= MX921_MAX_FRAME_LEN) {
                     uint8_t rx_buf[MX921_MAX_FRAME_LEN];
                     int read_state = radio.readData(rx_buf, rx_len);
+                    g_last_rf_rx_ms = millis();
                     if (read_state == RADIOLIB_ERR_NONE) {
                         // Check CRC16
                         size_t data_len = rx_len - 2;
@@ -276,9 +306,6 @@ void RadioTask(void *pvParameters) {
                             if (hdr->magic[0] == MX921_PKT_MAGIC_0 && hdr->magic[1] == MX921_PKT_MAGIC_1) {
                                 // Check if destination is for this node or broadcast
                                 if (hdr->node_id == THIS_NODE_ID || hdr->node_id == 0xFF) {
-                                    // Valid packet received -> reset activity watchdog!
-                                    g_last_activity_ms = millis();
-                                    
                                     // If fallback trial was active and packet arrived on target SF, clear fallback!
                                     if (g_sf_fallback_active) {
                                         Serial.println("[RadioTask] Valid packet received on new SF! Fallback cancelled.");
@@ -289,75 +316,91 @@ void RadioTask(void *pvParameters) {
                                     uint8_t *payload = rx_buf + sizeof(mx921_header_t);
 
                                     if (hdr->pkt_type == PKT_TYPE_DATA) {
+                                        // Operator/repeater serial traffic resets 10-min holdoff & suppresses beacons
+                                        g_last_activity_ms = millis();
+                                        g_last_serial_data_ms = millis();
                                         // Transparent RS-232 serial data from Gateway -> output immediately to UART1!
                                         if (payload_len > 0) {
                                             Serial.printf("[RadioTask] RX DATA (%u bytes) -> Forwarding to MX921 UART1\n", (unsigned)payload_len);
                                             uart_write_bytes(UART_NUM_1, (const char *)payload, payload_len);
                                         }
+                                    } else if (hdr->pkt_type == PKT_TYPE_PING) {
+                                        // Lightweight link probe / heartbeat: reply with ACK without resetting
+                                        // the 10-minute inactivity holdoff so scheduled sleep still expires cleanly.
+                                        Serial.printf("[RadioTask] RX PING (seq=%u) -> Sending ACK on SF%u\n", hdr->seq, g_current_sf);
+                                        last_beacon_ms = millis();
+                                        sendAckPacket(PKT_TYPE_PING, 0, g_current_sf);
                                     } else if (hdr->pkt_type == PKT_TYPE_CTRL) {
-                                    // Gateway control packet
-                                    if (payload_len >= sizeof(mx921_ctrl_payload_t)) {
-                                        mx921_ctrl_payload_t *ctrl = (mx921_ctrl_payload_t *)payload;
-                                        // Validate 4-byte auth tag
-                                        uint32_t expected_tag = mx921_calc_auth_tag(payload, sizeof(mx921_ctrl_payload_t) - 4, MX921_SHARED_SECRET);
-                                        uint32_t received_tag = ctrl->auth_tag[0] |
-                                                                ((uint32_t)ctrl->auth_tag[1] << 8) |
-                                                                ((uint32_t)ctrl->auth_tag[2] << 16) |
-                                                                ((uint32_t)ctrl->auth_tag[3] << 24);
+                                        // Gateway control packet
+                                        if (payload_len >= sizeof(mx921_ctrl_payload_t)) {
+                                            mx921_ctrl_payload_t *ctrl = (mx921_ctrl_payload_t *)payload;
+                                            // Validate 4-byte auth tag
+                                            uint32_t expected_tag = mx921_calc_auth_tag(payload, sizeof(mx921_ctrl_payload_t) - 4, MX921_SHARED_SECRET);
+                                            uint32_t received_tag = ctrl->auth_tag[0] |
+                                                                    ((uint32_t)ctrl->auth_tag[1] << 8) |
+                                                                    ((uint32_t)ctrl->auth_tag[2] << 16) |
+                                                                    ((uint32_t)ctrl->auth_tag[3] << 24);
 
-                                        if (expected_tag == received_tag) {
-                                            // Auth valid! Sync UTC epoch
-                                            if (ctrl->epoch_utc > 1700000000UL) {
-                                                struct timeval tv = { (time_t)ctrl->epoch_utc, 0 };
-                                                settimeofday(&tv, NULL);
-                                            }
+                                            if (expected_tag == received_tag) {
+                                                // Authenticated control command resets 10-min holdoff
+                                                g_last_activity_ms = millis();
 
-                                            // Process Command
-                                            if (ctrl->cmd_id == CMD_SET_SF) {
-                                                uint8_t target_sf = ctrl->param1;
-                                                Serial.printf("[RadioTask] CMD_SET_SF -> target SF%u\n", target_sf);
-                                                // Send ACK at CURRENT SF first!
-                                                sendAckPacket(CMD_SET_SF, 0, target_sf);
-                                                // Now switch to target SF
-                                                applySpreadingFactor(target_sf);
-                                                // If switching away from default SF9, start 60s dead-man fallback!
-                                                if (target_sf != LORA_SF_DEFAULT) {
-                                                    g_sf_fallback_active = true;
-                                                    g_sf_fallback_deadline_ms = millis() + SF_FALLBACK_TIMEOUT_MS;
-                                                    Serial.printf("[RadioTask] SF%u fallback watchdog started (60s)\n", target_sf);
+                                                // Sync UTC epoch
+                                                if (ctrl->epoch_utc > 1700000000UL) {
+                                                    struct timeval tv = { (time_t)ctrl->epoch_utc, 0 };
+                                                    settimeofday(&tv, NULL);
                                                 }
-                                            } else if (ctrl->cmd_id == CMD_SET_LOCK) {
-                                                bool lock = (ctrl->param1 != 0);
-                                                Serial.printf("[RadioTask] CMD_SET_LOCK -> %d\n", lock);
-                                                saveStayAwake(lock);
-                                                sendAckPacket(CMD_SET_LOCK, 0, g_current_sf);
-                                            } else if (ctrl->cmd_id == CMD_SET_SCHED) {
-                                                Serial.printf("[RadioTask] CMD_SET_SCHED -> %02u:00, dur=%u, hold=%u\n",
-                                                              ctrl->param1, ctrl->param2, ctrl->param3);
-                                                saveSchedule(ctrl->param1, ctrl->param2, ctrl->param3);
-                                                sendAckPacket(CMD_SET_SCHED, 0, g_current_sf);
-                                            } else if (ctrl->cmd_id == CMD_REQ_STATUS) {
-                                                sendAckPacket(CMD_REQ_STATUS, 0, g_current_sf);
+
+                                                // Process Command
+                                                if (ctrl->cmd_id == CMD_SET_SF) {
+                                                    uint8_t target_sf = ctrl->param1;
+                                                    Serial.printf("[RadioTask] CMD_SET_SF -> target SF%u\n", target_sf);
+                                                    // Send ACK at CURRENT SF first!
+                                                    sendAckPacket(CMD_SET_SF, 0, target_sf);
+                                                    // Now switch to target SF
+                                                    applySpreadingFactor(target_sf);
+                                                    // If switching away from default SF9, start 60s dead-man fallback!
+                                                    if (target_sf != LORA_SF_DEFAULT) {
+                                                        g_sf_fallback_active = true;
+                                                        g_sf_fallback_deadline_ms = millis() + SF_FALLBACK_TIMEOUT_MS;
+                                                        Serial.printf("[RadioTask] SF%u fallback watchdog started (60s)\n", target_sf);
+                                                    }
+                                                } else if (ctrl->cmd_id == CMD_SET_LOCK) {
+                                                    bool lock = (ctrl->param1 != 0);
+                                                    Serial.printf("[RadioTask] CMD_SET_LOCK -> %d\n", lock);
+                                                    saveStayAwake(lock);
+                                                    sendAckPacket(CMD_SET_LOCK, 0, g_current_sf);
+                                                } else if (ctrl->cmd_id == CMD_SET_SCHED) {
+                                                    Serial.printf("[RadioTask] CMD_SET_SCHED -> %02u:00, dur=%u, hold=%u\n",
+                                                                  ctrl->param1, ctrl->param2, ctrl->param3);
+                                                    saveSchedule(ctrl->param1, ctrl->param2, ctrl->param3);
+                                                    sendAckPacket(CMD_SET_SCHED, 0, g_current_sf);
+                                                } else if (ctrl->cmd_id == CMD_REQ_STATUS) {
+                                                    sendAckPacket(CMD_REQ_STATUS, 0, g_current_sf);
+                                                } else if (ctrl->cmd_id == CMD_REBOOT_NODE) {
+                                                    sendAckPacket(CMD_REBOOT_NODE, 0, g_current_sf);
+                                                    vTaskDelay(pdMS_TO_TICKS((uint32_t)ctrl->param1 * 1000UL + 100UL));
+                                                    ESP.restart();
+                                                }
+                                            } else {
+                                                Serial.println("[RadioTask] WARNING: Control packet Auth Tag mismatch!");
                                             }
-                                        } else {
-                                            Serial.println("[RadioTask] WARNING: Control packet Auth Tag mismatch!");
                                         }
                                     }
                                 }
                             }
+                        } else {
+                            Serial.printf("[RadioTask] CRC-16 Check Failed! rx_len=%u, received=0x%04X, calculated=0x%04X\n", (unsigned)rx_len, received_crc, calculated_crc);
+                            Serial.print("[RadioTask] Raw bytes: ");
+                            for (size_t b = 0; b < rx_len; b++) {
+                                Serial.printf("%02X", rx_buf[b]);
+                            }
+                            Serial.println();
                         }
-                    } else {
-                        Serial.printf("[RadioTask] CRC-16 Check Failed! rx_len=%u, received=0x%04X, calculated=0x%04X\n", (unsigned)rx_len, received_crc, calculated_crc);
-                        Serial.print("[RadioTask] Raw bytes: ");
-                        for (size_t b = 0; b < rx_len; b++) {
-                            Serial.printf("%02X", rx_buf[b]);
-                        }
-                        Serial.println();
                     }
                 }
+                radio.startReceive();
             }
-            radio.startReceive();
-        }
         }
 
         // Dead-Man Fallback Check (60s timer)
@@ -366,7 +409,7 @@ void RadioTask(void *pvParameters) {
             g_sf_fallback_active = false;
             applySpreadingFactor(LORA_SF_DEFAULT);
             // Send autonomous status report
-            sendAckPacket(0xFF, 0, LORA_SF_DEFAULT);
+            sendAckPacket(CMD_ACK_SF_FALLBACK, 0, LORA_SF_DEFAULT);
         }
 
         // Check if there are serial frames queued from UartBridgeTask to transmit over LoRa
@@ -390,6 +433,7 @@ void RadioTask(void *pvParameters) {
             Serial.printf("[RadioTask] Transmitting DATA (%u bytes payload, total %u bytes)...\n",
                           tx_frame.len, (unsigned)(data_len + 2));
 
+            waitTurnaroundGuard();
             digitalWrite(PIN_USER_LED, HIGH);
             int tx_res = radio.transmit(tx_buf, data_len + 2);
             digitalWrite(PIN_USER_LED, LOW);
@@ -397,13 +441,31 @@ void RadioTask(void *pvParameters) {
             radio.finishTransmit();
             radio.startReceive();
             ulTaskNotifyTake(pdTRUE, 0); // Discard TX_DONE notification
-            g_last_activity_ms = millis();
+            uint32_t done_ms = millis();
+            g_last_rf_tx_ms = done_ms;
+            g_last_activity_ms = done_ms;
+            g_last_serial_data_ms = done_ms;
         }
 
-        // Periodic heartbeat beacon when completely idle (every 10 seconds on bench)
-        if ((millis() - last_beacon_ms) >= 10000UL) {
+        // Coordinated Deep-Sleep Transition on Core 0 (sole owner of SX1262 SPI)
+        if (g_sleep_request_sec > 0 && uxQueueMessagesWaiting(xSerialTxQueue) == 0) {
+            uint32_t sleep_sec = g_sleep_request_sec;
+            Serial.printf("[RadioTask] Sending pre-sleep ACK and sleeping for %lu s...\n", (unsigned long)sleep_sec);
+            sendAckPacket(CMD_ACK_SLEEP_NOTICE, 0, g_current_sf);
+            setVext(false);
+            radio.sleep();
+            esp_sleep_enable_timer_wakeup((uint64_t)sleep_sec * 1000000ULL);
+            esp_deep_sleep_start();
+        }
+
+        // Periodic heartbeat beacon when completely idle (every 10 seconds on bench),
+        // suppressed for >= 1,500 ms after any serial DATA TX/RX so RMENU bursts never collide.
+        bool serial_quiet = (g_last_serial_data_ms == 0) ||
+                            ((millis() - g_last_serial_data_ms) >= SERIAL_POLL_SUPPRESS_MS);
+        if (serial_quiet && uxQueueMessagesWaiting(xSerialTxQueue) == 0 &&
+            (millis() - last_beacon_ms) >= 10000UL) {
             last_beacon_ms = millis();
-            sendAckPacket(0x00, 0, g_current_sf);
+            sendAckPacket(CMD_ACK_PERIODIC_BEACON, 0, g_current_sf);
         }
     }
 }
@@ -418,6 +480,10 @@ void UartBridgeTask(void *pvParameters) {
     while (1) {
         int len = uart_read_bytes(UART_NUM_1, buffer, sizeof(buffer), pdMS_TO_TICKS(15));
         if (len > 0) {
+            uint32_t rx_ms = millis();
+            g_last_activity_ms = rx_ms;
+            g_last_serial_data_ms = rx_ms;
+
             Serial.printf("[UartBridgeTask] RX from UART1 (%d bytes): ", len);
             for (int i = 0; i < len; i++) {
                 Serial.printf("%c", (buffer[i] >= 32 && buffer[i] <= 126) ? (char)buffer[i] : '.');
@@ -428,7 +494,6 @@ void UartBridgeTask(void *pvParameters) {
             frame.len = len;
             memcpy(frame.data, buffer, len);
             xQueueSend(xSerialTxQueue, &frame, pdMS_TO_TICKS(50));
-            g_last_activity_ms = millis();
         }
     }
 }
@@ -471,8 +536,8 @@ void PowerManagerTask(void *pvParameters) {
             continue;
         }
 
-        // Outside window and no activity for > 10 min -> Enter Deep Sleep (~1 mA)
-        Serial.println("[PowerManager] Window ended and inactivity > 10 min. Entering Deep Sleep...");
+        // Outside window and no activity for > 10 min -> Request Deep Sleep (~1 mA)
+        Serial.println("[PowerManager] Window ended and inactivity > 10 min. Requesting Deep Sleep...");
 
         // Calculate seconds until next scheduled wake window
         uint32_t sleep_sec;
@@ -485,19 +550,14 @@ void PowerManagerTask(void *pvParameters) {
         // Clamp sleep to at least 60 seconds
         if (sleep_sec < 60) sleep_sec = 60;
 
-        Serial.printf("[PowerManager] Sleeping for %lu seconds (Wake at %02u:00 UTC)...\n", (unsigned long)sleep_sec, g_wake_hour);
+        Serial.printf("[PowerManager] Handing off sleep (%lu s, wake at %02u:00 UTC) to RadioTask...\n",
+                      (unsigned long)sleep_sec, g_wake_hour);
 
-        // Power down MAX3232 transceiver by setting Vext HIGH
-        setVext(false);
-
-        // Put radio into deep sleep
-        radio.sleep();
-
-        // Configure timer wakeup
-        esp_sleep_enable_timer_wakeup((uint64_t)sleep_sec * 1000000ULL);
-
-        // Enter deep sleep
-        esp_deep_sleep_start();
+        g_sleep_request_sec = sleep_sec;
+        if (xRadioTaskHandle != NULL) {
+            xTaskNotifyGive(xRadioTaskHandle);
+        }
+        vTaskDelay(pdMS_TO_TICKS(5000));
     }
 }
 

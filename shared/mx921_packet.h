@@ -54,9 +54,17 @@ extern "C" {
 #define MX921_MAX_PAYLOAD_LEN        180
 #define MX921_MAX_FRAME_LEN          (sizeof(mx921_header_t) + MX921_MAX_PAYLOAD_LEN + sizeof(uint16_t))
 
-// Dead-Man Fallback Timeout
+// Dead-Man Fallback & Collision-Avoidance Timing Constants
 #define SF_FALLBACK_TIMEOUT_MS       60000UL     // 60 seconds fallback timeout
 #define ACTIVITY_WATCHDOG_MS         600000UL    // 10 minutes (600s) activity holdoff
+#define LORA_RX_TX_TURNAROUND_MS     25UL        // 25 ms RX-to-TX turnaround guard (20-30 ms)
+#define LORA_INTER_CHUNK_GAP_MS      85UL        // 85 ms TX-to-TX gap so ATmega328P finishes UART TX + re-arms SX1276 RX before next preamble
+#define SERIAL_POLL_SUPPRESS_MS      1600UL      // >=1,500 ms poll/beacon suppression after serial DATA TX/RX
+
+// Special ACK command codes
+#define CMD_ACK_PERIODIC_BEACON      0x00        // Autonomous idle beacon
+#define CMD_ACK_SLEEP_NOTICE         0xFE        // Node entering deep sleep notification
+#define CMD_ACK_SF_FALLBACK          0xFF        // Dead-man SF fallback notification
 
 // Shared Secret Key for Control Authentication (8 bytes)
 #define MX921_SHARED_SECRET          "MWS921LK"
