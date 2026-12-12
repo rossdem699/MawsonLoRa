@@ -163,6 +163,13 @@ class Mx921GatewayDaemon(object):
         self.last_serial_data_ts = 0.0
         self.last_heartbeat_poll_ts = time.time()
 
+        # Stock 900Tools 300ms Diagnostic Snapshot Cache & Coalescer
+        # (900Tools sets ReceivedBytesThreshold=97, sends DIAGM=FAST/DIAG1/DIAG0, and checks within 300ms)
+        self.cached_diag_payload = None
+        self.cached_diag_ts = 0.0
+        self.last_diag_fast_ts = 0.0
+        self.last_diag_lora_poll_ts = 0.0
+
         self.state = {
             "gateway": {
                 "uptime_sec": 0,
@@ -725,7 +732,21 @@ class Mx921GatewayDaemon(object):
             # Also extend heartbeat poll timer so we never poll right after a burst
             self.last_heartbeat_poll_ts = now
             summary = "DATA from Node %d: %d bytes (transparent serial)" % (node_id, len(payload))
-            self.broadcast_to_tcp_clients(payload)
+            if payload.lstrip().startswith(b"DG,"):
+                # Pad single 95-byte DG line with trailing CRLFs to >=99 bytes so .NET SerialPort
+                # ReceivedBytesThreshold=97 inside stock 900Tools fires immediately.
+                clean_dg = payload.strip() + b"\r\n\r\n\r\n"
+                if len(clean_dg) < 98:
+                    clean_dg = clean_dg + (b"\r\n" * ((98 - len(clean_dg)) // 2 + 1))
+                self.cached_diag_payload = clean_dg
+                self.cached_diag_ts = now
+                if (now - self.last_diag_fast_ts) <= 3.5:
+                    # Active 900Tools diagnostic session: serve synchronously on next DIAG0 trigger
+                    pass
+                else:
+                    self.broadcast_to_tcp_clients(payload)
+            else:
+                self.broadcast_to_tcp_clients(payload)
 
         elif pkt_type == PKT_TYPE_ACK:
             self.last_heartbeat_poll_ts = now
@@ -965,8 +986,31 @@ class Mx921GatewayDaemon(object):
                 line = buf[:idx].decode('ascii', errors='replace').strip()
                 buf = buf[idx + 1:]
 
-            if line.upper().startswith("AT") or line == "+++":
+            u_line = line.upper()
+            if u_line.startswith("AT") or line == "+++":
                 self.handle_at_command(client, line)
+            elif u_line == "DIAGM=FAST":
+                # 900Tools diagnostic burst step 1/3: record session & kick off single background LoRa poll
+                now_d = time.time()
+                self.last_diag_fast_ts = now_d
+                if (now_d - self.last_diag_lora_poll_ts) >= 0.85:
+                    self.last_diag_lora_poll_ts = now_d
+                    self.send_data_packet(b"DIAG1\r")
+            elif u_line == "DIAG1" and (time.time() - self.last_diag_fast_ts) <= 3.5:
+                # 900Tools diagnostic burst step 2/3: already polling via DIAGM=FAST above; avoid 2nd RF packet
+                now_d = time.time()
+                if (now_d - self.last_diag_lora_poll_ts) >= 0.85:
+                    self.last_diag_lora_poll_ts = now_d
+                    self.send_data_packet(b"DIAG1\r")
+            elif u_line == "DIAG0" and (time.time() - self.last_diag_fast_ts) <= 3.5:
+                # 900Tools diagnostic burst step 3/3 (CommStep=1 & ReceivedBytesThreshold=97 are now armed):
+                # Absorb DIAG0 over RF (ESP32 auto-quenches locally) and immediately return fresh cached DG frame (<5.5s TTL).
+                now_d = time.time()
+                if self.cached_diag_payload and (now_d - self.cached_diag_ts) <= 5.5:
+                    try:
+                        client.sendall(self.cached_diag_payload)
+                    except Exception:
+                        pass
             elif line:
                 # Normal transparent line - Spectra MX921 RS-232 expects CR (\r) delimiter
                 self.send_data_packet((line + "\r").encode('ascii'))

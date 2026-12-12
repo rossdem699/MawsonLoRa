@@ -79,6 +79,10 @@ static uint32_t g_last_rf_rx_ms = 0;
 static uint32_t g_last_rf_tx_ms = 0;
 static uint16_t g_packet_seq = 0;
 
+// One-Shot 900Tools Diagnostic Guard (prevents 10 Hz DIAG1 stream from flooding LoRa)
+static volatile bool g_diag_oneshot_pending = false;
+static volatile uint32_t g_diag_suppress_until_ms = 0;
+
 // Interrupt Service Routine for SX1262 DIO1
 #if defined(ESP8266) || defined(ESP32)
   ICACHE_RAM_ATTR
@@ -322,8 +326,17 @@ void RadioTask(void *pvParameters) {
                                         g_last_serial_data_ms = millis();
                                         // Transparent RS-232 serial data from Gateway -> output immediately to UART1!
                                         if (payload_len > 0) {
-                                            Serial.printf("[RadioTask] RX DATA (%u bytes) -> Forwarding to MX921 UART1\n", (unsigned)payload_len);
-                                            uart_write_bytes(UART_NUM_1, (const char *)payload, payload_len);
+                                            if (payload_len >= 5 && memcmp(payload, "DIAG1", 5) == 0) {
+                                                // One-shot diagnostic poll: request 1 FAST DG snapshot and auto-quench
+                                                Serial.println("[RadioTask] RX DIAG1 -> One-shot MX921 diagnostic snapshot poll");
+                                                g_diag_oneshot_pending = true;
+                                                g_diag_suppress_until_ms = 0;
+                                                const char *diag_cmd = "DIAGM=FAST\rDIAG1\r";
+                                                uart_write_bytes(UART_NUM_1, diag_cmd, strlen(diag_cmd));
+                                            } else {
+                                                Serial.printf("[RadioTask] RX DATA (%u bytes) -> Forwarding to MX921 UART1\n", (unsigned)payload_len);
+                                                uart_write_bytes(UART_NUM_1, (const char *)payload, payload_len);
+                                            }
                                         }
                                     } else if (hdr->pkt_type == PKT_TYPE_PING) {
                                         // Lightweight link probe / heartbeat: reply with ACK without resetting
@@ -491,6 +504,18 @@ void UartBridgeTask(void *pvParameters) {
             }
             Serial.println();
 
+            // Guard against continuous 10 Hz MX921 diagnostic stream ("DG,...") flooding half-duplex LoRa:
+            // Immediately send DIAG0 locally to quench the stream after capturing 1 clean DG snapshot.
+            if (len >= 20 && memcmp(buffer, "DG,", 3) == 0) {
+                uart_write_bytes(UART_NUM_1, "DIAG0\r", 6);
+                if (!g_diag_oneshot_pending && (int32_t)(rx_ms - g_diag_suppress_until_ms) < 0) {
+                    // Drop trailing duplicate 10 Hz DG frame that was already in UART flight
+                    continue;
+                }
+                g_diag_oneshot_pending = false;
+                g_diag_suppress_until_ms = rx_ms + 450;
+            }
+
             serial_frame_t frame;
             frame.len = len;
             memcpy(frame.data, buffer, len);
@@ -595,6 +620,9 @@ void setup() {
     uart_driver_install(UART_NUM_1, 1024, 1024, 0, NULL, 0);
     uart_param_config(UART_NUM_1, &uart_config);
     uart_set_pin(UART_NUM_1, PIN_UART1_TX, PIN_UART1_RX, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    // Ensure MX921 continuous diagnostic stream is quenched on boot
+    uart_write_bytes(UART_NUM_1, "DIAG0\r", 6);
+    uart_flush_input(UART_NUM_1);
     Serial.printf("[Setup] Initialized native ESP-IDF UART1 (TX=%d, RX=%d) at 57600 baud\n", PIN_UART1_TX, PIN_UART1_RX);
 
     xSerialTxQueue = xQueueCreate(SERIAL_TX_QUEUE_LEN, sizeof(serial_frame_t));
