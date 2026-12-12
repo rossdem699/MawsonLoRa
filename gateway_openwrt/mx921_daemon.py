@@ -169,6 +169,7 @@ class Mx921GatewayDaemon(object):
         self.cached_diag_ts = 0.0
         self.last_diag_fast_ts = 0.0
         self.last_diag_lora_poll_ts = 0.0
+        self.diag_awaiting_live_reply = False
 
         self.state = {
             "gateway": {
@@ -740,8 +741,10 @@ class Mx921GatewayDaemon(object):
                 self.cached_diag_payload = single_dg + single_dg
                 self.cached_diag_ts = now
                 if (now - self.last_diag_fast_ts) <= 3.5:
-                    # Active 900Tools diagnostic session: serve synchronously on next DIAG0 trigger
-                    pass
+                    if self.diag_awaiting_live_reply:
+                        # Cold-cache first click: deliver the 190-byte 2-line DG payload immediately (~420ms < 3000ms CommTimer)
+                        self.diag_awaiting_live_reply = False
+                        self.broadcast_to_tcp_clients(self.cached_diag_payload)
                 else:
                     self.broadcast_to_tcp_clients(payload)
             elif payload.strip() == b"\x1b[2J" and (now - self.last_diag_fast_ts) <= 3.5:
@@ -1006,13 +1009,17 @@ class Mx921GatewayDaemon(object):
                     self.send_data_packet(b"DIAG1\r")
             elif u_line == "DIAG0" and (time.time() - self.last_diag_fast_ts) <= 3.5:
                 # 900Tools diagnostic burst step 3/3 (CommStep=1 & ReceivedBytesThreshold=97 are now armed):
-                # Absorb DIAG0 over RF (ESP32 auto-quenches locally) and immediately return fresh cached DG frame (<5.5s TTL).
+                # Absorb DIAG0 over RF (ESP32 auto-quenches locally) and immediately return fresh cached DG frame (<5.5s TTL),
+                # or mark awaiting_live_reply=True so a cold-cache first click delivers as soon as LoRa returns (~420ms).
                 now_d = time.time()
                 if self.cached_diag_payload and (now_d - self.cached_diag_ts) <= 5.5:
+                    self.diag_awaiting_live_reply = False
                     try:
                         client.sendall(self.cached_diag_payload)
                     except Exception:
                         pass
+                else:
+                    self.diag_awaiting_live_reply = True
             elif line:
                 # Normal transparent line - Spectra MX921 RS-232 expects CR (\r) delimiter
                 self.send_data_packet((line + "\r").encode('ascii'))
