@@ -261,7 +261,7 @@ void RadioTask(void *pvParameters) {
         g_current_sf,               // Spreading factor
         5,                          // Coding rate (4/5)
         0x12,                       // Private Sync word
-        LORA_TX_POWER_BENCH_DBM,    // 2 dBm bench power
+        LORA_TX_POWER_MAX_DBM,      // 22 dBm max PA output
         8,                          // Preamble length
         1.6,                        // TCXO voltage
         false                       // DCDC regulator
@@ -277,7 +277,8 @@ void RadioTask(void *pvParameters) {
 
     radio.setDio1Action(onDio1Interrupt);
     radio.startReceive();
-    Serial.printf("[RadioTask] SX1262 Ready: 916.8 MHz, BW 125 kHz, SF%u, CR 4/5, Sync 0x12\n", g_current_sf);
+    Serial.printf("[RadioTask] SX1262 Ready: 916.8 MHz, BW 125 kHz, SF%u, CR 4/5, Sync 0x12, TX %d dBm\n",
+                  g_current_sf, LORA_TX_POWER_MAX_DBM);
 
     // Bench beacon timer
     uint32_t last_beacon_ms = millis();
