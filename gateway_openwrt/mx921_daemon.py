@@ -733,18 +733,20 @@ class Mx921GatewayDaemon(object):
             self.last_heartbeat_poll_ts = now
             summary = "DATA from Node %d: %d bytes (transparent serial)" % (node_id, len(payload))
             if payload.lstrip().startswith(b"DG,"):
-                # Pad single 95-byte DG line with trailing CRLFs to >=99 bytes so .NET SerialPort
-                # ReceivedBytesThreshold=97 inside stock 900Tools fires immediately.
-                clean_dg = payload.strip() + b"\r\n\r\n\r\n"
-                if len(clean_dg) < 98:
-                    clean_dg = clean_dg + (b"\r\n" * ((98 - len(clean_dg)) // 2 + 1))
-                self.cached_diag_payload = clean_dg
+                # Stock 900Tools requires ReceivedBytesThreshold>=97 AND Split(',').Length > 18
+                # (expecting >=2 back-to-back 18-field DG lines from a 300ms 10Hz burst).
+                # Duplicating the single fresh 95-byte DG line (190B, 35 fields) satisfies both checks!
+                single_dg = payload.strip() + b"\r\n"
+                self.cached_diag_payload = single_dg + single_dg
                 self.cached_diag_ts = now
                 if (now - self.last_diag_fast_ts) <= 3.5:
                     # Active 900Tools diagnostic session: serve synchronously on next DIAG0 trigger
                     pass
                 else:
                     self.broadcast_to_tcp_clients(payload)
+            elif payload.strip() == b"\x1b[2J" and (now - self.last_diag_fast_ts) <= 3.5:
+                # Suppress MX921's 4-byte ANSI clear-screen echo from local DIAG0 quench during 900Tools diagnostics
+                pass
             else:
                 self.broadcast_to_tcp_clients(payload)
 
