@@ -40,10 +40,13 @@
   const elTxtResetPing = document.getElementById('txtResetPing');
   const elTxtPingDesc = document.getElementById('txtPingDesc');
 
+  const elBtnToggleNodeWifi = document.getElementById('btnToggleNodeWifi');
+  const elTxtNodeWifi = document.getElementById('txtNodeWifi');
   const elBtnToggleCommission = document.getElementById('btnToggleCommission');
   const elTxtCommission = document.getElementById('txtCommission');
   const elTxtCommissionDesc = document.getElementById('txtCommissionDesc');
   let currentCommissionMode = false;
+  let currentNodeWifiActive = false;
 
   const elInpWakeHour = document.getElementById('inpWakeHour');
   const elInpDuration = document.getElementById('inpDuration');
@@ -493,7 +496,21 @@
       }
       if (typeof data.gateway.commissioning_mode === 'boolean') {
         currentCommissionMode = data.gateway.commissioning_mode;
-        if (elBtnToggleCommission) {
+        if (elBtnToggleNodeWifi) {
+    elBtnToggleNodeWifi.addEventListener('click', function () {
+      const nextState = !currentNodeWifiActive;
+      elBtnToggleNodeWifi.className = 'btn-toggle ' + (nextState ? 'btn-lock-on' : 'btn-lock-off');
+      if (elTxtNodeWifi) elTxtNodeWifi.textContent = nextState ? 'HENDO WIFI: ON' : 'HENDO WIFI: OFF';
+      sendTrackedControlAction(
+        'set_remote_commission_wifi',
+        { enabled: nextState },
+        'Hendo Setup Wi-Fi ' + (nextState ? 'ON' : 'OFF'),
+        false
+      );
+    });
+  }
+
+  if (elBtnToggleCommission) {
           if (currentCommissionMode) {
             elBtnToggleCommission.className = 'btn-toggle btn-lock-on';
             if (elTxtCommission) elTxtCommission.textContent = 'BEACONS: ON (1/min)';
@@ -526,6 +543,12 @@
       if (node.prearm_stay_awake && !node.maintenance_lock && elTxtStayAwake) {
         elTxtStayAwake.textContent = 'STAY AWAKE: ARMED';
       }
+    }
+
+    currentNodeWifiActive = !!node.commission_wifi_active;
+    if (elBtnToggleNodeWifi && elTxtNodeWifi && (!trackedCtrlCmd || trackedCtrlCmd.action !== 'set_remote_commission_wifi')) {
+      elBtnToggleNodeWifi.className = 'btn-toggle ' + (currentNodeWifiActive ? 'btn-lock-on' : 'btn-lock-off');
+      elTxtNodeWifi.textContent = currentNodeWifiActive ? 'HENDO WIFI: ON' : 'HENDO WIFI: OFF';
     }
 
     // Sleep-Aware UI Guard Evaluation
@@ -1127,6 +1150,20 @@
       false
     );
   });
+
+  if (elBtnToggleNodeWifi) {
+    elBtnToggleNodeWifi.addEventListener('click', function () {
+      const nextState = !currentNodeWifiActive;
+      elBtnToggleNodeWifi.className = 'btn-toggle ' + (nextState ? 'btn-lock-on' : 'btn-lock-off');
+      if (elTxtNodeWifi) elTxtNodeWifi.textContent = nextState ? 'HENDO WIFI: ON' : 'HENDO WIFI: OFF';
+      sendTrackedControlAction(
+        'set_remote_commission_wifi',
+        { enabled: nextState },
+        'Hendo Setup Wi-Fi ' + (nextState ? 'ON' : 'OFF'),
+        false
+      );
+    });
+  }
 
   if (elBtnToggleCommission) {
     elBtnToggleCommission.addEventListener('click', async function () {
