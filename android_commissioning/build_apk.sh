@@ -10,12 +10,14 @@ BUILD="$DIR/build"
 rm -rf "$BUILD"
 mkdir -p "$BUILD/gen" "$BUILD/classes" "$BUILD/dex" "$BUILD/res_compiled"
 
-echo "[1/5] Linking resources & manifest with aapt2..."
+echo "[1/5] Compiling & linking resources + manifest with aapt2..."
+"$BT/aapt2" compile --dir "$DIR/res" -o "$BUILD/res_compiled/resources.zip"
 "$BT/aapt2" link \
   -I "$PLATFORM" \
   --manifest "$DIR/AndroidManifest.xml" \
   --java "$BUILD/gen" \
-  -o "$BUILD/app-unaligned.apk"
+  -o "$BUILD/app-unaligned.apk" \
+  "$BUILD/res_compiled/resources.zip"
 
 echo "[2/5] Compiling Java sources (JDK 17 -> Java 11 bytecode)..."
 javac -source 11 -target 11 \

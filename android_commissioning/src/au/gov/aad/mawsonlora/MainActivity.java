@@ -51,9 +51,11 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity implements LocationListener {
 
     private static final String ESP_BASE = "http://192.168.4.1";
-    private static final double MAWSON_LAT = -67.6027;
-    private static final double MAWSON_LON = 62.8738;
+    private static final double DEFAULT_MAWSON_LAT = -67.6027;
+    private static final double DEFAULT_MAWSON_LON = 62.8738;
     private static final int REQ_LOC = 101;
+    private double mawsonLat = DEFAULT_MAWSON_LAT;
+    private double mawsonLon = DEFAULT_MAWSON_LON;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService netExec = Executors.newSingleThreadExecutor();
@@ -129,6 +131,10 @@ public class MainActivity extends Activity implements LocationListener {
             toneGen = new ToneGenerator(AudioManager.STREAM_MUSIC, 85);
         } catch (Exception ignored) {}
 
+        android.content.SharedPreferences sp = getSharedPreferences("mawson_lora", MODE_PRIVATE);
+        mawsonLat = Double.longBitsToDouble(sp.getLong("base_lat", Double.doubleToRawLongBits(DEFAULT_MAWSON_LAT)));
+        mawsonLon = Double.longBitsToDouble(sp.getLong("base_lon", Double.doubleToRawLongBits(DEFAULT_MAWSON_LON)));
+
         buildUi();
         bindWifiNetwork();
         requestLocationAndStart();
@@ -199,6 +205,23 @@ public class MainActivity extends Activity implements LocationListener {
         rfCard.addView(pingBtns);
         rfCard.addView(spaceV(8));
         rfCard.addView(rfBtns);
+        rfCard.addView(spaceV(8));
+        Button btnSetBase = makeBtn("Set Mawson Base GPS Here", "#0F766E", v -> {
+            if (!hasGps) {
+                Toast.makeText(this, "Waiting for GPS satellite fix first...", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            mawsonLat = gpsLat;
+            mawsonLon = gpsLon;
+            getSharedPreferences("mawson_lora", MODE_PRIVATE).edit()
+                    .putLong("base_lat", Double.doubleToRawLongBits(mawsonLat))
+                    .putLong("base_lon", Double.doubleToRawLongBits(mawsonLon))
+                    .apply();
+            distMawsonKm = 0.0;
+            updateRfDisplay();
+            Toast.makeText(this, String.format(Locale.US, "Saved Mawson Base GPS: %.5f, %.5f", mawsonLat, mawsonLon), Toast.LENGTH_LONG).show();
+        });
+        rfCard.addView(btnSetBase);
         root.addView(rfCard);
         root.addView(spaceV(12));
 
@@ -384,7 +407,7 @@ public class MainActivity extends Activity implements LocationListener {
         gpsAlt = loc.getAltitude();
         gpsAcc = loc.getAccuracy();
         float[] res = new float[2];
-        Location.distanceBetween(gpsLat, gpsLon, MAWSON_LAT, MAWSON_LON, res);
+        Location.distanceBetween(gpsLat, gpsLon, mawsonLat, mawsonLon, res);
         distMawsonKm = res[0] / 1000.0;
         double brg = res[1];
         if (brg < 0) brg += 360.0;
