@@ -53,18 +53,25 @@ NODE_ID_GATEWAY = 0x00
 NODE_ID_MT_HENDERSON = 0x01
 NODE_ID_MT_PARSONS = 0x02
 
-PKT_TYPE_DATA = 0x01
-PKT_TYPE_CTRL = 0x02
-PKT_TYPE_ACK  = 0x03
-PKT_TYPE_PING = 0x04
+PKT_TYPE_DATA       = 0x01
+PKT_TYPE_CTRL       = 0x02
+PKT_TYPE_ACK        = 0x03
+PKT_TYPE_PING       = 0x04
+PKT_TYPE_COMMISSION = 0x05
 
-CMD_SET_SF      = 0x10
-CMD_SET_LOCK    = 0x11
-CMD_SET_SCHED   = 0x12
-CMD_REQ_STATUS  = 0x13
-CMD_REBOOT_NODE = 0x14
+CMD_SET_SF           = 0x10
+CMD_SET_LOCK         = 0x11
+CMD_SET_SCHED        = 0x12
+CMD_REQ_STATUS       = 0x13
+CMD_REBOOT_NODE      = 0x14
+CMD_SET_COMMISSION   = 0x15
+CMD_SLEEP_NOW        = 0x16
+CMD_REQ_REPEATER_TEST = 0x17
+CMD_REHEARSAL_RESULT = 0x18
 
 CMD_ACK_PERIODIC_BEACON = 0x00
+CMD_ACK_COMMISSION_PONG = 0xFC
+CMD_ACK_REHEARSAL_WAKE  = 0xFD
 CMD_ACK_SLEEP_NOTICE    = 0xFE
 CMD_ACK_SF_FALLBACK     = 0xFF
 
@@ -73,6 +80,11 @@ PWR_STATE_ACTIVITY_HOLD      = (1 << 1)
 PWR_STATE_MAINTENANCE_LOCK   = (1 << 2)
 PWR_STATE_VEXT_ENABLED       = (1 << 3)
 PWR_STATE_SF_FALLBACK_ACTIVE = (1 << 4)
+PWR_STATE_COMMISSION_WIFI    = (1 << 5)
+
+MAWSON_TZ_OFFSET_SEC         = 5 * 3600
+DEFAULT_WAKE_HOUR_UTC        = 7  # 07:00 UTC = 12:00 PM Mawson Time (UTC+5)
+COMMISSION_BEACON_INTERVAL_SEC = 1.25
 
 SHARED_SECRET = b"MWS921LK"
 
@@ -171,10 +183,19 @@ class Mx921GatewayDaemon(object):
         self.last_diag_lora_poll_ts = 0.0
         self.diag_awaiting_live_reply = False
 
+        # Field Commissioning & Deep-Sleep Rehearsal State
+        self.commissioning_mode = False
+        self.last_comm_beacon_ts = 0.0
+        self.rehearsal_verify_node = None
+        self.rehearsal_verify_deadline = 0.0
+        self.rehearsal_last_mx_info = ""
+
         self.state = {
             "gateway": {
                 "uptime_sec": 0,
                 "utc_time": "",
+                "mawson_time": "",
+                "commissioning_mode": False,
                 "lora_freq_mhz": 916.8,
                 "current_sf": 9,
                 "bw_khz": 125.0,
@@ -203,6 +224,10 @@ class Mx921GatewayDaemon(object):
                     "power_state_raw": 0,
                     "power_state_desc": "SLEEPING / UNREACHABLE",
                     "maintenance_lock": False,
+                    "prearm_stay_awake": False,
+                    "commission_wifi_active": False,
+                    "last_wake_mawson": "—",
+                    "last_wake_drift_sec": None,
                     "scheduled_window": False,
                     "activity_hold": False,
                     "holdoff_rem_sec": 0,
@@ -220,8 +245,8 @@ class Mx921GatewayDaemon(object):
                         "temp_c": 21.5
                     },
                     "schedule_config": {
-                        "wake_hour_utc": 0,
-                        "duration_min": 60,
+                        "wake_hour_utc": DEFAULT_WAKE_HOUR_UTC,
+                        "duration_min": 10,
                         "holdoff_min": 10
                     }
                 },
@@ -354,6 +379,8 @@ class Mx921GatewayDaemon(object):
         now = time.time()
         self.state["gateway"]["uptime_sec"] = int(now - self.start_time)
         self.state["gateway"]["utc_time"] = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(now))
+        self.state["gateway"]["mawson_time"] = time.strftime("%Y-%m-%d %H:%M:%S Mawson (UTC+5)", time.gmtime(now + MAWSON_TZ_OFFSET_SEC))
+        self.state["gateway"]["commissioning_mode"] = self.commissioning_mode
         self.state["gateway"]["connected_clients"] = len(self.tcp_clients)
         self.state["gateway"]["current_sf"] = self.current_sf
         self.state["gateway"]["active_target_node"] = self.active_node_id
@@ -644,12 +671,43 @@ class Mx921GatewayDaemon(object):
             self.pending_cmd = None
             self.save_state()
 
+    def send_commissioning_beacon(self, node_id=None):
+        """Send 1 Hz Field Commissioning beacon carrying Mawson's last RX RSSI/SNR + UTC epoch."""
+        if node_id is None:
+            node_id = self.active_node_id
+        node = self.state["nodes"].get(str(node_id))
+        now = time.time()
+        gw_rssi_x10 = -32768
+        gw_snr_x10 = 0
+        gw_age_s = 0xFFFF
+        if node and node.get("last_seen_epoch", 0) > 0:
+            age = max(0, int(now - node["last_seen_epoch"]))
+            gw_age_s = min(age, 65534)
+            gw_rssi_x10 = int(round(node["link"].get("rssi_dbm", -120.0) * 10.0))
+            gw_snr_x10 = int(round(node["link"].get("snr_db", 0.0) * 10.0))
+        self.tx_seq = (self.tx_seq + 1) & 0xFFFF
+        hdr = struct.pack('<2sBBHB', MX_MAGIC, node_id, PKT_TYPE_COMMISSION, self.tx_seq, 0)
+        payload = struct.pack('<hhHI', gw_rssi_x10, gw_snr_x10, gw_age_s, int(now))
+        body = hdr + payload
+        crc = crc16_ccitt(body)
+        pkt = body + struct.pack('<H', crc)
+        self.send_raw_lora(pkt, summary="COMM_BEACON #%d -> Node %d (Mawson RX %.1f dBm)" % (
+            self.tx_seq, node_id, gw_rssi_x10 / 10.0 if gw_rssi_x10 > -30000 else -120.0
+        ))
+
     def maybe_send_background_heartbeat(self, now):
         """
-        Send periodic lightweight PING when completely idle, strictly suppressed
-        for >= 1,500 ms after any serial DATA TX or RX activity so multi-chunk RMENU
-        bursts cannot collide in mid-air with gateway polls.
+        Send periodic lightweight PING (or 1.25s Field Commissioning beacons when enabled),
+        strictly suppressed for >= 1,500 ms after any serial DATA TX or RX activity so
+        multi-chunk RMENU / 900Tools bursts cannot collide in mid-air with gateway polls.
         """
+        # Check rehearsal MX921 verification timeout
+        if self.rehearsal_verify_node is not None and now >= self.rehearsal_verify_deadline:
+            nid = self.rehearsal_verify_node
+            self.rehearsal_verify_node = None
+            print("[DAEMON] Rehearsal MX921 INFO? timed out -> sending FAIL to Node %d" % nid)
+            self.send_control_packet(nid, CMD_REHEARSAL_RESULT, p1=0, summary="REHEARSAL_FAIL -> Node %d" % nid)
+
         if self.pending_cmd is not None or self.pending_sf_switch is not None:
             return
 
@@ -660,6 +718,14 @@ class Mx921GatewayDaemon(object):
 
         # Suppress for >= 1,500 ms after any serial DATA TX or RX activity
         if self.last_serial_data_ts > 0 and (now - self.last_serial_data_ts) < SERIAL_DATA_POLL_SUPPRESS_SEC:
+            return
+
+        # Latching Field Commissioning Mode: continuous ~1 Hz beacons until operator turns it OFF
+        if self.commissioning_mode:
+            if (now - self.last_comm_beacon_ts) >= COMMISSION_BEACON_INTERVAL_SEC:
+                self.last_comm_beacon_ts = now
+                self.last_heartbeat_poll_ts = now
+                self.send_commissioning_beacon(self.active_node_id)
             return
 
         if (now - self.last_heartbeat_poll_ts) < HEARTBEAT_POLL_INTERVAL_SEC:
@@ -714,10 +780,25 @@ class Mx921GatewayDaemon(object):
 
         payload = bytes(raw[7:-2])
         now_int = int(now)
+        was_sleeping = bool(node.get("sleeping_or_unreachable", True))
         node["last_seen_epoch"] = now_int
-        node["last_seen_str"] = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(now_int))
+        node["last_seen_str"] = time.strftime("%Y-%m-%d %H:%M:%S Mawson", time.gmtime(now_int + MAWSON_TZ_OFFSET_SEC))
         node["power_state_raw"] = flags
         node["unreachable"] = False
+        node["commission_wifi_active"] = bool(flags & PWR_STATE_COMMISSION_WIFI)
+
+        if was_sleeping and pkt_type != PKT_TYPE_DATA:
+            mawson_tm = time.gmtime(now_int + MAWSON_TZ_OFFSET_SEC)
+            node["last_wake_mawson"] = time.strftime("%Y-%m-%d %H:%M:%S", mawson_tm)
+            sched_hr_mawson = (node["schedule_config"]["wake_hour_utc"] + 5) % 24
+            actual_sec = mawson_tm.tm_hour * 3600 + mawson_tm.tm_min * 60 + mawson_tm.tm_sec
+            target_sec = sched_hr_mawson * 3600
+            drift = actual_sec - target_sec
+            if drift > 43200:
+                drift -= 86400
+            elif drift < -43200:
+                drift += 86400
+            node["last_wake_drift_sec"] = drift
 
         node["scheduled_window"] = bool(flags & PWR_STATE_SCHEDULED_WINDOW)
         node["activity_hold"] = bool(flags & PWR_STATE_ACTIVITY_HOLD)
@@ -751,6 +832,17 @@ class Mx921GatewayDaemon(object):
                 # Suppress MX921's 4-byte ANSI clear-screen echo from local DIAG0 quench during 900Tools diagnostics
                 pass
             else:
+                # Check if this DATA packet completes an automated Mawson->Hendo->MX921 rehearsal check
+                if self.rehearsal_verify_node == node_id and b"MX921" in payload:
+                    self.rehearsal_verify_node = None
+                    self.rehearsal_last_mx_info = payload.decode('ascii', errors='replace').strip()
+                    print("[DAEMON] Automated MX921 round-trip PASSED: %s" % self.rehearsal_last_mx_info)
+                    self.send_control_packet(
+                        node_id,
+                        CMD_REHEARSAL_RESULT,
+                        p1=1,
+                        summary="REHEARSAL_PASS -> Node %d (%s)" % (node_id, self.rehearsal_last_mx_info[:24])
+                    )
                 self.broadcast_to_tcp_clients(payload)
 
         elif pkt_type == PKT_TYPE_ACK:
@@ -770,12 +862,40 @@ class Mx921GatewayDaemon(object):
                     node["scheduled_window"] = False
                     node["vext_enabled"] = False
                     node["holdoff_rem_sec"] = 0
-                    summary = "SLEEP_ACK #%d: Node %d entering deep sleep (next wake %02d:00 UTC)" % (
-                        seq, node_id, node["schedule_config"]["wake_hour_utc"]
+                    summary = "SLEEP_ACK #%d: Node %d entering deep sleep (next wake %02d:00 Mawson)" % (
+                        seq, node_id, (node["schedule_config"]["wake_hour_utc"] + 5) % 24
                     )
+                elif cmd_ack == CMD_ACK_COMMISSION_PONG:
+                    summary = "COMM_PONG #%d: SF%d, RSSI %.1f dBm, SNR %.1f dB" % (
+                        seq, current_sf, rssi, snr
+                    )
+                elif cmd_ack == CMD_ACK_REHEARSAL_WAKE:
+                    summary = "REHEARSAL_WAKE #%d: Node %d requesting Mawson MX921 INFO? check" % (seq, node_id)
+                    print("[DAEMON] Node %d requested automated MX921 INFO? round-trip verification!" % node_id)
+                    self.rehearsal_verify_node = node_id
+                    self.rehearsal_verify_deadline = now + 4.0
+                    self.send_data_packet(b"INFO?\r", node_id)
                 else:
                     summary = "ACK #%d: cmd=0x%02X, SF%d, Holdoff=%ds, %dmV, %.1fC" % (
                         seq, cmd_ack, current_sf, holdoff_rem, vbat, node["telemetry"]["temp_c"]
+                    )
+
+                # Pre-Arm "Stay On at Hendo": if armed while sleeping, lock awake immediately on first wake ACK!
+                if (cmd_ack != CMD_ACK_SLEEP_NOTICE and
+                    node.get("prearm_stay_awake") and
+                    not node.get("maintenance_lock") and
+                    self.pending_cmd is None):
+                    print("[DAEMON] Pre-Armed Stay-On triggered for Node %d! Locking awake..." % node_id)
+                    self.start_tracked_command(
+                        req_id=int(now * 1000),
+                        action="set_maintenance_lock",
+                        node_id=node_id,
+                        pkt_kind="ctrl",
+                        cmd_id=CMD_SET_LOCK,
+                        p1=1,
+                        max_retries=CTRL_MAX_RETRIES,
+                        summary="PREARM_LOCK: StayAwake=1 -> Node %d" % node_id,
+                        meta={"enabled": True}
                     )
 
                 # Resolve pending SF switch if matching
@@ -1061,16 +1181,59 @@ class Mx921GatewayDaemon(object):
 
             elif action == "set_maintenance_lock":
                 lock = bool(params.get("enabled", False))
+                node_obj = self.state["nodes"].get(str(node_id))
+                if node_obj:
+                    node_obj["prearm_stay_awake"] = lock
+                if lock and node_obj and node_obj.get("sleeping_or_unreachable"):
+                    # Node is currently asleep: keep Pre-Arm armed so first wake packet locks it awake!
+                    self.state["gateway"]["last_cmd"] = {
+                        "id": req_id,
+                        "action": "set_maintenance_lock",
+                        "node_id": node_id,
+                        "status": "ok",
+                        "message": "PRE-ARMED: Will lock Node %d awake on next 12:00 PM Mawson wake" % node_id
+                    }
+                    self.save_state()
+                else:
+                    self.start_tracked_command(
+                        req_id=req_id,
+                        action="set_maintenance_lock",
+                        node_id=node_id,
+                        pkt_kind="ctrl",
+                        cmd_id=CMD_SET_LOCK,
+                        p1=(1 if lock else 0),
+                        max_retries=CTRL_MAX_RETRIES,
+                        summary="WEB_CMD: StayAwake=%d -> Node %d" % (1 if lock else 0, node_id),
+                        meta={"enabled": lock}
+                    )
+
+            elif action == "set_commissioning_mode":
+                en = bool(params.get("enabled", False))
+                self.commissioning_mode = en
+                self.last_comm_beacon_ts = 0.0
+                print("[DAEMON] Field Commissioning Beacons -> %s" % ("ON" if en else "OFF"))
+                self.state["gateway"]["commissioning_mode"] = en
+                self.state["gateway"]["last_cmd"] = {
+                    "id": req_id,
+                    "action": "set_commissioning_mode",
+                    "node_id": node_id,
+                    "status": "ok",
+                    "message": "Field Commissioning Beacons %s" % ("ACTIVE (1 Hz continuous)" if en else "STOPPED")
+                }
+                self.save_state()
+
+            elif action == "set_remote_commission_wifi":
+                en = bool(params.get("enabled", False))
                 self.start_tracked_command(
                     req_id=req_id,
-                    action="set_maintenance_lock",
+                    action="set_remote_commission_wifi",
                     node_id=node_id,
                     pkt_kind="ctrl",
-                    cmd_id=CMD_SET_LOCK,
-                    p1=(1 if lock else 0),
+                    cmd_id=CMD_SET_COMMISSION,
+                    p1=(1 if en else 0),
                     max_retries=CTRL_MAX_RETRIES,
-                    summary="WEB_CMD: StayAwake=%d -> Node %d" % (1 if lock else 0, node_id),
-                    meta={"enabled": lock}
+                    summary="WEB_CMD: NodeWiFi=%d -> Node %d" % (1 if en else 0, node_id),
+                    meta={"enabled": en}
                 )
 
             elif action == "set_sf":

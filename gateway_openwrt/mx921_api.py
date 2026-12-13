@@ -603,6 +603,14 @@ def handle_post_request(req):
         enabled = bool(req.get('enabled', False))
         return (200, queue_command('set_maintenance_lock', node_id, {"enabled": enabled}))
 
+    elif action == 'set_commissioning_mode':
+        enabled = bool(req.get('enabled', False))
+        return (200, queue_command('set_commissioning_mode', node_id, {"enabled": enabled}))
+
+    elif action == 'set_remote_commission_wifi':
+        enabled = bool(req.get('enabled', False))
+        return (200, queue_command('set_remote_commission_wifi', node_id, {"enabled": enabled}))
+
     elif action == 'set_sf':
         sf = int(req.get('sf', 9))
         if sf not in (9, 11):

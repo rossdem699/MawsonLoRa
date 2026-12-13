@@ -38,6 +38,11 @@
   const elTxtResetPing = document.getElementById('txtResetPing');
   const elTxtPingDesc = document.getElementById('txtPingDesc');
 
+  const elBtnToggleCommission = document.getElementById('btnToggleCommission');
+  const elTxtCommission = document.getElementById('txtCommission');
+  const elTxtCommissionDesc = document.getElementById('txtCommissionDesc');
+  let currentCommissionMode = false;
+
   const elInpWakeHour = document.getElementById('inpWakeHour');
   const elInpDuration = document.getElementById('inpDuration');
   const elInpHoldoff = document.getElementById('inpHoldoff');
@@ -481,6 +486,23 @@
           updateSfButtons(currentSf);
         }
       }
+      if (data.gateway.mawson_time) {
+        elGatewayUtc.textContent = data.gateway.mawson_time;
+      }
+      if (typeof data.gateway.commissioning_mode === 'boolean') {
+        currentCommissionMode = data.gateway.commissioning_mode;
+        if (elBtnToggleCommission) {
+          if (currentCommissionMode) {
+            elBtnToggleCommission.className = 'btn-toggle btn-lock-on';
+            if (elTxtCommission) elTxtCommission.textContent = 'BEACONS: ON (1 Hz)';
+            if (elTxtCommissionDesc) elTxtCommissionDesc.textContent = 'Stays ON until turned OFF';
+          } else {
+            elBtnToggleCommission.className = 'btn-toggle btn-lock-off';
+            if (elTxtCommission) elTxtCommission.textContent = 'BEACONS: OFF';
+            if (elTxtCommissionDesc) elTxtCommissionDesc.textContent = '1 Hz traverse & Yagi align pings';
+          }
+        }
+      }
       if (data.gateway.last_cmd) {
         reconcileTrackedCommand(data.gateway.last_cmd);
       }
@@ -492,12 +514,16 @@
     // 2. Active Node Details
     const node = (data.nodes && data.nodes[String(currentNodeId)]) || {};
     const wakeHr = (node.schedule_config && node.schedule_config.wake_hour_utc !== undefined)
-      ? node.schedule_config.wake_hour_utc : 0;
-    const wakeStr = String(wakeHr).padStart(2, '0') + ':00 UTC';
+      ? node.schedule_config.wake_hour_utc : 7;
+    const mawsonWakeHr = (wakeHr + 5) % 24;
+    const wakeStr = String(mawsonWakeHr).padStart(2, '0') + ':00 Mawson (' + String(wakeHr).padStart(2, '0') + ':00 UTC)';
 
-    currentLockState = !!node.maintenance_lock;
+    currentLockState = !!(node.maintenance_lock || node.prearm_stay_awake);
     if (!trackedCtrlCmd || trackedCtrlCmd.action !== 'set_maintenance_lock') {
       updateStayAwakeButton(currentLockState);
+      if (node.prearm_stay_awake && !node.maintenance_lock && elTxtStayAwake) {
+        elTxtStayAwake.textContent = 'STAY AWAKE: ARMED';
+      }
     }
 
     // Sleep-Aware UI Guard Evaluation
@@ -506,7 +532,7 @@
     if (currentNodeUnreachable) {
       elBadgeLiveState.textContent = 'SLEEPING / UNREACHABLE';
       elBadgeLiveState.className = 'state-badge badge-unreachable';
-      elTxtLockDesc.textContent = 'Next wake window: ' + wakeStr;
+      elTxtLockDesc.textContent = (node.prearm_stay_awake ? 'ARMED for ' : 'Next wake: ') + wakeStr;
 
       if (elSleepGuardBanner) {
         elSleepGuardBanner.style.display = 'flex';
@@ -967,6 +993,20 @@
       false
     );
   });
+
+  if (elBtnToggleCommission) {
+    elBtnToggleCommission.addEventListener('click', async function () {
+      const nextState = !currentCommissionMode;
+      try {
+        await fetch(API_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'set_commissioning_mode', node_id: currentNodeId, enabled: nextState })
+        });
+      } catch (e) { /* ignore */ }
+      fetchState();
+    });
+  }
 
   elBtnSf9.addEventListener('click', function () {
     if (currentSf === 9) return;

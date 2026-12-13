@@ -24,6 +24,7 @@ extern "C" {
 #define PKT_TYPE_CTRL                0x02 // Gateway control command to node
 #define PKT_TYPE_ACK                 0x03 // Node ACK / status / telemetry sync to gateway
 #define PKT_TYPE_PING                0x04 // Periodic heartbeat / keepalive
+#define PKT_TYPE_COMMISSION          0x05 // 1 Hz Commissioning beacon from Mawson (carries Mawson RX RSSI/SNR)
 
 // Control Command IDs (Inside PKT_TYPE_CTRL payload)
 #define CMD_SET_SF                   0x10 // Change Spreading Factor (Payload: [TargetSF 1B])
@@ -31,6 +32,10 @@ extern "C" {
 #define CMD_SET_SCHED                0x12 // Update Schedule (Payload: [Hour 1B][DurationMin 1B][HoldMin 1B])
 #define CMD_REQ_STATUS               0x13 // Request immediate status / telemetry report
 #define CMD_REBOOT_NODE              0x14 // Reboot node (Payload: [DelaySec 1B])
+#define CMD_SET_COMMISSION           0x15 // Enable/Disable Commissioning Wi-Fi AP (Payload: [Enable 1B: 0/1])
+#define CMD_SLEEP_NOW                0x16 // Enter deep sleep immediately (Payload: [Minutes 1B: 0=next daily wake])
+#define CMD_REQ_REPEATER_TEST        0x17 // Ask node/gateway to run end-to-end MX921 INFO? round-trip test
+#define CMD_REHEARSAL_RESULT         0x18 // Gateway confirms end-to-end MX921 test result (Payload: [Pass 1B: 0/1])
 
 // Power & Sleep State Flags (1 Byte Bitfield in Header Flags)
 #define PWR_STATE_SCHEDULED_WINDOW   (1 << 0) // Currently inside scheduled daily wake window
@@ -38,6 +43,13 @@ extern "C" {
 #define PWR_STATE_MAINTENANCE_LOCK   (1 << 2) // "Stay Awake" maintenance lock active
 #define PWR_STATE_VEXT_ENABLED       (1 << 3) // Switched 3.3V rail active (MAX3232 ON)
 #define PWR_STATE_SF_FALLBACK_ACTIVE (1 << 4) // Currently in 60s dead-man SF fallback trial
+#define PWR_STATE_COMMISSION_WIFI    (1 << 5) // Local Commissioning Wi-Fi AP active
+
+// Mawson Timezone & Default Production Schedule (12:00 PM Midday Mawson = 07:00 UTC)
+#define MAWSON_TZ_OFFSET_SEC         (5 * 3600)
+#define DEFAULT_WAKE_HOUR_UTC        7        // 07:00 UTC = 12:00 PM Mawson Time (UTC+5)
+#define DEFAULT_WAKE_DURATION_MIN    10       // 10-minute daily wake window
+#define DEFAULT_HOLDOFF_MIN          10       // 10-minute inactivity hold-off
 
 // Fixed LoRa Radio Parameters (SX1262 <-> SX1276 Interoperable)
 #define LORA_FREQ_DEFAULT_HZ         916800000UL // 916.8 MHz (AU915 ISM)
@@ -63,6 +75,8 @@ extern "C" {
 
 // Special ACK command codes
 #define CMD_ACK_PERIODIC_BEACON      0x00        // Autonomous idle beacon
+#define CMD_ACK_COMMISSION_PONG      0xFC        // Fast pong reply to Mawson 1Hz commissioning beacon
+#define CMD_ACK_REHEARSAL_WAKE       0xFD        // Node woke from 10-min deep-sleep rehearsal -> request Mawson INFO? test
 #define CMD_ACK_SLEEP_NOTICE         0xFE        // Node entering deep sleep notification
 #define CMD_ACK_SF_FALLBACK          0xFF        // Dead-man SF fallback notification
 
@@ -101,6 +115,14 @@ typedef struct {
     int16_t  temp_c_x10;       // Temperature in 0.1 deg C
     uint32_t epoch_utc;        // Last synchronized node epoch
 } mx921_ack_payload_t;
+
+// Commissioning Beacon Payload (Gateway -> Node, 10 Bytes)
+typedef struct {
+    int16_t  gw_last_rssi_x10; // Last RSSI Mawson heard from Node (0.1 dBm, -32768 if none)
+    int16_t  gw_last_snr_x10;  // Last SNR Mawson heard from Node (0.1 dB)
+    uint16_t gw_rx_age_sec;    // Seconds since Mawson last heard Node (0xFFFF if never)
+    uint32_t epoch_utc;        // Current Mawson UTC epoch timestamp
+} mx921_comm_beacon_t;
 #pragma pack(pop)
 
 // CCITT CRC-16 (Polynomial 0x1021, init 0xFFFF)

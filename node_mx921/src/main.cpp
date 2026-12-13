@@ -19,6 +19,8 @@
 #include <SPI.h>
 #include <RadioLib.h>
 #include <Preferences.h>
+#include <WiFi.h>
+#include <WebServer.h>
 #include <sys/time.h>
 #include <esp_sleep.h>
 #include "driver/uart.h"
@@ -35,6 +37,11 @@
 
 #define PIN_VEXT_CTRL      36  // Switched Vext: LOW = Enabled, HIGH = Disabled
 #define PIN_USER_LED       35  // Active HIGH LED
+#define PIN_PRG_BUTTON     0   // Boot/PRG button (hold 2s to toggle Commissioning Wi-Fi)
+
+// Local Commissioning Wi-Fi SoftAP (ONLY active during field commissioning, 0 mA in production)
+#define COMM_AP_SSID       "MawsonLoRa-Field"
+#define COMM_AP_PASS       "mawson921"
 
 // External UART1 connected to MAX3232 -> MX921 Front RJ45 MIC Port
 // Using through-hole header pins GPIO 48 (TX) and GPIO 47 (RX)
@@ -65,9 +72,27 @@ static SX1262 radio = new Module(PIN_LORA_NSS, PIN_LORA_DIO1, PIN_LORA_RST, PIN_
 static Preferences prefs;
 static uint8_t g_current_sf = LORA_SF_DEFAULT;
 static bool g_stay_awake_lock = false;
-static uint8_t g_wake_hour = 0;       // 00:00 UTC/local
-static uint8_t g_duration_min = 60;   // 60 minutes
-static uint8_t g_holdoff_min = 10;    // 10 minutes (600s)
+static uint8_t g_wake_hour = DEFAULT_WAKE_HOUR_UTC;     // 07:00 UTC = 12:00 PM Mawson Time (UTC+5)
+static uint8_t g_duration_min = DEFAULT_WAKE_DURATION_MIN; // 10 minutes
+static uint8_t g_holdoff_min = DEFAULT_HOLDOFF_MIN;     // 10 minutes (600s)
+static bool g_comm_wifi_enabled = true;                 // Commissioning Wi-Fi AP (disabled in production)
+static bool g_comm_wifi_running = false;
+static bool g_rehearsal_pending = false;
+static uint32_t g_rehearsal_wifi_deadline_ms = 0;
+
+// Live Commissioning Telemetry (read by Pixel 7 app over local Wi-Fi)
+static volatile float g_last_rx_rssi = -120.0f;
+static volatile float g_last_rx_snr = 0.0f;
+static volatile uint32_t g_last_rx_ms = 0;
+static volatile uint32_t g_comm_rx_count = 0;
+static volatile float g_gw_last_rssi = -120.0f;
+static volatile float g_gw_last_snr = 0.0f;
+static volatile uint16_t g_gw_rx_age_sec = 0xFFFF;
+static volatile bool g_gw_rx_valid = false;
+static volatile bool g_req_repeater_test_flag = false;
+static volatile uint8_t g_rehearsal_state = 0; // 0=IDLE, 1=AWAITING_WAKE_TEST, 2=PASSED, 3=FAILED
+static char g_last_mx_info[96] = "";
+static WebServer g_commServer(80);
 
 // Power, Collision-Avoidance & Watchdog State
 static volatile uint32_t g_last_activity_ms = 0;
@@ -110,14 +135,138 @@ static inline void blinkLed(uint16_t ms) {
 void loadConfig() {
     prefs.begin("mx921", false);
     g_stay_awake_lock = prefs.getBool("stay_awake", false);
-    g_wake_hour = prefs.getUChar("wake_hr", 0);
-    g_duration_min = prefs.getUChar("dur_min", 60);
-    g_holdoff_min = prefs.getUChar("hold_min", 10);
+    g_wake_hour = prefs.getUChar("wake_hr", DEFAULT_WAKE_HOUR_UTC);
+    g_duration_min = prefs.getUChar("dur_min", DEFAULT_WAKE_DURATION_MIN);
+    g_holdoff_min = prefs.getUChar("hold_min", DEFAULT_HOLDOFF_MIN);
+    g_comm_wifi_enabled = prefs.getBool("comm_wifi", true);
+    g_rehearsal_pending = prefs.getBool("reh_pend", false);
     g_current_sf = prefs.getUChar("sf", LORA_SF_DEFAULT);
     if (g_current_sf != 9 && g_current_sf != 11) {
         g_current_sf = LORA_SF_DEFAULT;
     }
     prefs.end();
+}
+
+void saveCommissionWifi(bool enable) {
+    prefs.begin("mx921", false);
+    prefs.putBool("comm_wifi", enable);
+    prefs.end();
+    g_comm_wifi_enabled = enable;
+}
+
+void saveRehearsalPending(bool pending) {
+    prefs.begin("mx921", false);
+    prefs.putBool("reh_pend", pending);
+    prefs.end();
+    g_rehearsal_pending = pending;
+}
+
+static uint32_t calcSecondsUntilNextWake() {
+    time_t now_sec;
+    time(&now_sec);
+    struct tm timeinfo;
+    gmtime_r(&now_sec, &timeinfo);
+    uint32_t cur_sec_of_day = (uint32_t)timeinfo.tm_hour * 3600UL + (uint32_t)timeinfo.tm_min * 60UL + (uint32_t)timeinfo.tm_sec;
+    uint32_t start_sec = (uint32_t)g_wake_hour * 3600UL;
+    uint32_t sleep_sec = (cur_sec_of_day < start_sec) ? (start_sec - cur_sec_of_day)
+                                                      : ((24UL * 3600UL - cur_sec_of_day) + start_sec);
+    if (sleep_sec < 60UL) sleep_sec = 60UL;
+    return sleep_sec;
+}
+
+void saveStayAwake(bool lock);
+void saveSchedule(uint8_t hour, uint8_t duration, uint8_t holdoff);
+
+static void stopCommissioningWifi() {
+    if (g_comm_wifi_running) {
+        g_commServer.stop();
+        WiFi.softAPdisconnect(true);
+        WiFi.mode(WIFI_OFF);
+        g_comm_wifi_running = false;
+        Serial.println("[CommWiFi] SoftAP stopped -> Wi-Fi 100% OFF (0 mA).");
+    }
+}
+
+static void startCommissioningWifi() {
+    if (g_comm_wifi_running) return;
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(COMM_AP_SSID, COMM_AP_PASS);
+    g_commServer.on("/api/status", HTTP_GET, []() {
+        time_t now_sec;
+        time(&now_sec);
+        uint32_t rx_age = (g_last_rx_ms > 0) ? (millis() - g_last_rx_ms) : 999999UL;
+        uint32_t hold_total = (uint32_t)g_holdoff_min * 60000UL;
+        uint32_t elapsed = millis() - g_last_activity_ms;
+        uint16_t hold_rem = (elapsed < hold_total) ? (uint16_t)((hold_total - elapsed) / 1000UL) : 0;
+        const char *reh_str = (g_rehearsal_state == 2) ? "PASSED" :
+                              (g_rehearsal_state == 3) ? "FAILED" :
+                              (g_rehearsal_state == 1) ? "WOKEN" : "IDLE";
+        char json[512];
+        snprintf(json, sizeof(json),
+            "{\"node_id\":%u,\"sf\":%u,\"tx_dbm\":%d,\"rx_rssi\":%.1f,\"rx_snr\":%.1f,"
+            "\"rx_count\":%lu,\"rx_age_ms\":%lu,\"gw_rssi\":%.1f,\"gw_snr\":%.1f,"
+            "\"gw_rx_age_s\":%u,\"gw_valid\":%s,\"epoch_utc\":%lu,\"wake_hour_utc\":%u,"
+            "\"duration_min\":%u,\"holdoff_rem_s\":%u,\"vbat_mv\":5000,\"temp_c\":21.5,"
+            "\"stay_awake\":%s,\"comm_wifi\":%s,\"rehearsal_state\":\"%s\","
+            "\"next_wake_sec\":%lu,\"last_mx_info\":\"%s\"}",
+            THIS_NODE_ID, g_current_sf, LORA_TX_POWER_MAX_DBM,
+            (double)g_last_rx_rssi, (double)g_last_rx_snr,
+            (unsigned long)g_comm_rx_count, (unsigned long)rx_age,
+            (double)g_gw_last_rssi, (double)g_gw_last_snr,
+            (unsigned)g_gw_rx_age_sec, g_gw_rx_valid ? "true" : "false",
+            (unsigned long)now_sec, (unsigned)g_wake_hour,
+            (unsigned)g_duration_min, (unsigned)hold_rem,
+            g_stay_awake_lock ? "true" : "false",
+            g_comm_wifi_running ? "true" : "false",
+            reh_str, (unsigned long)calcSecondsUntilNextWake(), g_last_mx_info);
+        g_commServer.send(200, "application/json", json);
+    });
+    g_commServer.on("/api/repeater_test", HTTP_POST, []() {
+        g_last_mx_info[0] = '\0';
+        g_rehearsal_state = 1;
+        g_req_repeater_test_flag = true;
+        if (xRadioTaskHandle != NULL) xTaskNotifyGive(xRadioTaskHandle);
+        g_commServer.send(200, "application/json", "{\"ok\":true,\"msg\":\"Mawson round-trip MX921 test requested\"}");
+    });
+    g_commServer.on("/api/rehearsal", HTTP_POST, []() {
+        uint32_t sec = 600; // Default 10 minutes
+        if (g_commServer.hasArg("sec")) {
+            long s = g_commServer.arg("sec").toInt();
+            if (s >= 15 && s <= 3600) sec = (uint32_t)s;
+        }
+        saveCommissionWifi(false);
+        saveRehearsalPending(true);
+        saveStayAwake(false);
+        char resp[128];
+        snprintf(resp, sizeof(resp), "{\"ok\":true,\"sleep_sec\":%lu,\"msg\":\"Entering deep sleep rehearsal\"}", (unsigned long)sec);
+        g_commServer.send(200, "application/json", resp);
+        delay(250);
+        g_sleep_request_sec = sec;
+        if (xRadioTaskHandle != NULL) xTaskNotifyGive(xRadioTaskHandle);
+    });
+    g_commServer.on("/api/production", HTTP_POST, []() {
+        uint8_t hr = DEFAULT_WAKE_HOUR_UTC;
+        if (g_commServer.hasArg("wake_hour_utc")) {
+            hr = (uint8_t)(g_commServer.arg("wake_hour_utc").toInt() % 24);
+        }
+        saveSchedule(hr, DEFAULT_WAKE_DURATION_MIN, DEFAULT_HOLDOFF_MIN);
+        saveStayAwake(false);
+        saveCommissionWifi(false);
+        saveRehearsalPending(false);
+        uint32_t next_s = calcSecondsUntilNextWake();
+        char resp[160];
+        snprintf(resp, sizeof(resp),
+            "{\"ok\":true,\"wake_hour_utc\":%u,\"next_wake_sec\":%lu,\"msg\":\"Locked to production midday schedule\"}",
+            (unsigned)hr, (unsigned long)next_s);
+        g_commServer.send(200, "application/json", resp);
+        delay(250);
+        g_sleep_request_sec = next_s;
+        if (xRadioTaskHandle != NULL) xTaskNotifyGive(xRadioTaskHandle);
+    });
+    g_commServer.begin();
+    g_comm_wifi_running = true;
+    Serial.printf("[CommWiFi] SoftAP '%s' ready at http://%s/api/status\n",
+                  COMM_AP_SSID, WiFi.softAPIP().toString().c_str());
 }
 
 void saveStayAwake(bool lock) {
@@ -165,6 +314,9 @@ uint8_t getPowerStateFlags() {
     flags |= PWR_STATE_VEXT_ENABLED;
     if (g_sf_fallback_active) {
         flags |= PWR_STATE_SF_FALLBACK_ACTIVE;
+    }
+    if (g_comm_wifi_running) {
+        flags |= PWR_STATE_COMMISSION_WIFI;
     }
     
     return flags;
@@ -311,6 +463,11 @@ void RadioTask(void *pvParameters) {
                             if (hdr->magic[0] == MX921_PKT_MAGIC_0 && hdr->magic[1] == MX921_PKT_MAGIC_1) {
                                 // Check if destination is for this node or broadcast
                                 if (hdr->node_id == THIS_NODE_ID || hdr->node_id == 0xFF) {
+                                    // Record live RF RX metrics for commissioning app
+                                    g_last_rx_rssi = radio.getRSSI();
+                                    g_last_rx_snr = radio.getSNR();
+                                    g_last_rx_ms = millis();
+
                                     // If fallback trial was active and packet arrived on target SF, clear fallback!
                                     if (g_sf_fallback_active) {
                                         Serial.println("[RadioTask] Valid packet received on new SF! Fallback cancelled.");
@@ -320,7 +477,27 @@ void RadioTask(void *pvParameters) {
                                     size_t payload_len = data_len - sizeof(mx921_header_t);
                                     uint8_t *payload = rx_buf + sizeof(mx921_header_t);
 
-                                    if (hdr->pkt_type == PKT_TYPE_DATA) {
+                                    if (hdr->pkt_type == PKT_TYPE_COMMISSION) {
+                                        // 1 Hz Commissioning beacon from Mawson carrying Mawson's RX RSSI/SNR + UTC epoch
+                                        g_comm_rx_count = g_comm_rx_count + 1;
+                                        g_last_activity_ms = millis();
+                                        if (payload_len >= sizeof(mx921_comm_beacon_t)) {
+                                            mx921_comm_beacon_t *cb = (mx921_comm_beacon_t *)payload;
+                                            if (cb->gw_last_rssi_x10 > -30000) {
+                                                g_gw_last_rssi = cb->gw_last_rssi_x10 / 10.0f;
+                                                g_gw_last_snr = cb->gw_last_snr_x10 / 10.0f;
+                                                g_gw_rx_age_sec = cb->gw_rx_age_sec;
+                                                g_gw_rx_valid = true;
+                                            }
+                                            if (cb->epoch_utc > 1700000000UL) {
+                                                struct timeval tv = { (time_t)cb->epoch_utc, 0 };
+                                                settimeofday(&tv, NULL);
+                                            }
+                                        }
+                                        // Reply immediately with lightweight pong so Mawson measures our uplink too!
+                                        last_beacon_ms = millis();
+                                        sendAckPacket(CMD_ACK_COMMISSION_PONG, 0, g_current_sf);
+                                    } else if (hdr->pkt_type == PKT_TYPE_DATA) {
                                         // Operator/repeater serial traffic resets 10-min holdoff & suppresses beacons
                                         g_last_activity_ms = millis();
                                         g_last_serial_data_ms = millis();
@@ -384,6 +561,14 @@ void RadioTask(void *pvParameters) {
                                                     Serial.printf("[RadioTask] CMD_SET_LOCK -> %d\n", lock);
                                                     saveStayAwake(lock);
                                                     sendAckPacket(CMD_SET_LOCK, 0, g_current_sf);
+                                                    // If operator turned Stay-Awake OFF outside commissioning, return to deep sleep
+                                                    // until next scheduled 12:00 PM Mawson wake window!
+                                                    if (!lock && !g_comm_wifi_running) {
+                                                        uint8_t flags_now = getPowerStateFlags();
+                                                        if (!(flags_now & PWR_STATE_SCHEDULED_WINDOW)) {
+                                                            g_sleep_request_sec = calcSecondsUntilNextWake();
+                                                        }
+                                                    }
                                                 } else if (ctrl->cmd_id == CMD_SET_SCHED) {
                                                     Serial.printf("[RadioTask] CMD_SET_SCHED -> %02u:00, dur=%u, hold=%u\n",
                                                                   ctrl->param1, ctrl->param2, ctrl->param3);
@@ -395,6 +580,23 @@ void RadioTask(void *pvParameters) {
                                                     sendAckPacket(CMD_REBOOT_NODE, 0, g_current_sf);
                                                     vTaskDelay(pdMS_TO_TICKS((uint32_t)ctrl->param1 * 1000UL + 100UL));
                                                     ESP.restart();
+                                                } else if (ctrl->cmd_id == CMD_SET_COMMISSION) {
+                                                    bool en = (ctrl->param1 != 0);
+                                                    Serial.printf("[RadioTask] CMD_SET_COMMISSION -> %d\n", en);
+                                                    saveCommissionWifi(en);
+                                                    sendAckPacket(CMD_SET_COMMISSION, 0, g_current_sf);
+                                                } else if (ctrl->cmd_id == CMD_SLEEP_NOW) {
+                                                    uint32_t s = (ctrl->param1 > 0) ? ((uint32_t)ctrl->param1 * 60UL) : calcSecondsUntilNextWake();
+                                                    Serial.printf("[RadioTask] CMD_SLEEP_NOW -> %lu s\n", (unsigned long)s);
+                                                    saveStayAwake(false);
+                                                    saveCommissionWifi(false);
+                                                    sendAckPacket(CMD_SLEEP_NOW, 0, g_current_sf);
+                                                    g_sleep_request_sec = s;
+                                                } else if (ctrl->cmd_id == CMD_REHEARSAL_RESULT) {
+                                                    g_rehearsal_state = (ctrl->param1 != 0) ? 2 : 3;
+                                                    Serial.printf("[RadioTask] CMD_REHEARSAL_RESULT -> %s\n",
+                                                                  g_rehearsal_state == 2 ? "PASSED" : "FAILED");
+                                                    sendAckPacket(CMD_REHEARSAL_RESULT, 0, g_current_sf);
                                                 }
                                             } else {
                                                 Serial.println("[RadioTask] WARNING: Control packet Auth Tag mismatch!");
@@ -461,11 +663,20 @@ void RadioTask(void *pvParameters) {
             g_last_serial_data_ms = done_ms;
         }
 
+        // If Pixel 7 Commissioning App requested an end-to-end Mawson->Hendo->MX921 round-trip test,
+        // or if node just woke from 10-min Deep-Sleep Rehearsal, trigger Mawson to query MX921 INFO?
+        if (g_req_repeater_test_flag) {
+            g_req_repeater_test_flag = false;
+            Serial.println("[RadioTask] Requesting Mawson end-to-end MX921 INFO? round-trip test...");
+            sendAckPacket(CMD_ACK_REHEARSAL_WAKE, 0, g_current_sf);
+        }
+
         // Coordinated Deep-Sleep Transition on Core 0 (sole owner of SX1262 SPI)
         if (g_sleep_request_sec > 0 && uxQueueMessagesWaiting(xSerialTxQueue) == 0) {
             uint32_t sleep_sec = g_sleep_request_sec;
             Serial.printf("[RadioTask] Sending pre-sleep ACK and sleeping for %lu s...\n", (unsigned long)sleep_sec);
             sendAckPacket(CMD_ACK_SLEEP_NOTICE, 0, g_current_sf);
+            stopCommissioningWifi();
             setVext(false);
             radio.sleep();
             esp_sleep_enable_timer_wakeup((uint64_t)sleep_sec * 1000000ULL);
@@ -504,6 +715,19 @@ void UartBridgeTask(void *pvParameters) {
             }
             Serial.println();
 
+            // Capture MX921 INFO? reply snippet for Pixel 7 Commissioning App confirmation
+            if (len >= 12 && memcmp(buffer, "MX921", 5) == 0) {
+                size_t copy_len = (len < (int)(sizeof(g_last_mx_info) - 1)) ? (size_t)len : (sizeof(g_last_mx_info) - 1);
+                size_t j = 0;
+                for (size_t i = 0; i < copy_len; i++) {
+                    char c = (char)buffer[i];
+                    if (c >= 32 && c <= 126 && c != '"' && c != '\\') {
+                        g_last_mx_info[j++] = c;
+                    }
+                }
+                g_last_mx_info[j] = '\0';
+            }
+
             // Guard against continuous 10 Hz MX921 diagnostic stream ("DG,...") flooding half-duplex LoRa:
             // Immediately send DIAG0 locally to quench the stream after capturing 1 clean DG snapshot.
             if (len >= 20 && memcmp(buffer, "DG,", 3) == 0) {
@@ -534,8 +758,8 @@ void PowerManagerTask(void *pvParameters) {
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(1000));
 
-        // 1. If Maintenance Lock is ON, stay awake 24/7
-        if (g_stay_awake_lock) {
+        // 1. If Maintenance Lock OR active Commissioning Wi-Fi is ON, stay awake
+        if (g_stay_awake_lock || g_comm_wifi_running) {
             continue;
         }
 
@@ -596,6 +820,7 @@ void setup() {
 
     pinMode(PIN_USER_LED, OUTPUT);
     digitalWrite(PIN_USER_LED, LOW);
+    pinMode(PIN_PRG_BUTTON, INPUT_PULLUP);
 
     // Power up MAX3232 transceiver via switched Vext (LOW = ON)
     setVext(true);
@@ -606,6 +831,21 @@ void setup() {
 
     loadConfig();
     g_last_activity_ms = millis();
+
+    // Check if waking from the 10-minute Deep-Sleep Rehearsal timer
+    if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER && g_rehearsal_pending) {
+        Serial.println("[Setup] Woke from Deep-Sleep Rehearsal! Requesting Mawson MX921 verification...");
+        saveRehearsalPending(false);
+        g_rehearsal_state = 1; // WOKEN / awaiting Mawson INFO? test
+        g_req_repeater_test_flag = true;
+        // Briefly bring up Commissioning Wi-Fi for 3 minutes so Pixel 7 sees PASSED confirmation
+        g_rehearsal_wifi_deadline_ms = millis() + 180000UL;
+        startCommissioningWifi();
+    } else if (g_comm_wifi_enabled) {
+        startCommissioningWifi();
+    } else {
+        WiFi.mode(WIFI_OFF);
+    }
 
     // Initialize native ESP-IDF UART1 on GPIO 48 (TX) and GPIO 47 (RX)
     uart_config_t uart_config = {
@@ -662,6 +902,38 @@ void setup() {
 }
 
 void loop() {
-    // FreeRTOS governs all tasks; Arduino loop idles
-    vTaskDelay(pdMS_TO_TICKS(1000));
+    // Handle local Commissioning Wi-Fi API requests (only when Commissioning Wi-Fi is active)
+    if (g_comm_wifi_running) {
+        g_commServer.handleClient();
+        // Auto-shutdown temporary post-rehearsal confirmation Wi-Fi after 3 minutes
+        if (!g_comm_wifi_enabled && g_rehearsal_wifi_deadline_ms > 0 &&
+            (long)(millis() - g_rehearsal_wifi_deadline_ms) >= 0) {
+            g_rehearsal_wifi_deadline_ms = 0;
+            stopCommissioningWifi();
+        }
+    } else if (g_comm_wifi_enabled) {
+        startCommissioningWifi();
+    }
+    if (!g_comm_wifi_enabled && g_comm_wifi_running && g_rehearsal_wifi_deadline_ms == 0) {
+        stopCommissioningWifi();
+    }
+
+    // Hold PRG/USER button (GPIO 0) for 2 seconds to toggle Commissioning Wi-Fi on site
+    static uint32_t prg_press_start = 0;
+    if (digitalRead(PIN_PRG_BUTTON) == LOW) {
+        if (prg_press_start == 0) {
+            prg_press_start = millis();
+        } else if ((millis() - prg_press_start) >= 2000UL) {
+            bool next_state = !g_comm_wifi_enabled;
+            saveCommissionWifi(next_state);
+            if (next_state) startCommissioningWifi();
+            else stopCommissioningWifi();
+            blinkLed(300);
+            prg_press_start = millis() + 5000UL; // debounce until release
+        }
+    } else {
+        prg_press_start = 0;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(g_comm_wifi_running ? 10 : 250));
 }
