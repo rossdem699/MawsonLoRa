@@ -83,8 +83,8 @@ PWR_STATE_SF_FALLBACK_ACTIVE = (1 << 4)
 PWR_STATE_COMMISSION_WIFI    = (1 << 5)
 
 MAWSON_TZ_OFFSET_SEC         = 5 * 3600
-DEFAULT_WAKE_HOUR_UTC        = 7  # 07:00 UTC = 12:00 PM Mawson Time (UTC+5)
-COMMISSION_BEACON_INTERVAL_SEC = 1.25
+DEFAULT_WAKE_HOUR_UTC        = 7     # 07:00 UTC = 12:00 PM Mawson Time (UTC+5)
+COMMISSION_BEACON_INTERVAL_SEC = 60.0  # 1/minute background beacon when enabled on Duinotech
 
 SHARED_SECRET = b"MWS921LK"
 
@@ -671,8 +671,8 @@ class Mx921GatewayDaemon(object):
             self.pending_cmd = None
             self.save_state()
 
-    def send_commissioning_beacon(self, node_id=None):
-        """Send 1 Hz Field Commissioning beacon carrying Mawson's last RX RSSI/SNR + UTC epoch."""
+    def send_commissioning_beacon(self, node_id=None, is_reply=False):
+        """Send Commissioning beacon (1/min) or immediate reply (flags=1) carrying Mawson's RX RSSI/SNR + UTC epoch."""
         if node_id is None:
             node_id = self.active_node_id
         node = self.state["nodes"].get(str(node_id))
@@ -686,13 +686,15 @@ class Mx921GatewayDaemon(object):
             gw_rssi_x10 = int(round(node["link"].get("rssi_dbm", -120.0) * 10.0))
             gw_snr_x10 = int(round(node["link"].get("snr_db", 0.0) * 10.0))
         self.tx_seq = (self.tx_seq + 1) & 0xFFFF
-        hdr = struct.pack('<2sBBHB', MX_MAGIC, node_id, PKT_TYPE_COMMISSION, self.tx_seq, 0)
+        hdr_flags = 1 if is_reply else 0
+        hdr = struct.pack('<2sBBHB', MX_MAGIC, node_id, PKT_TYPE_COMMISSION, self.tx_seq, hdr_flags)
         payload = struct.pack('<hhHI', gw_rssi_x10, gw_snr_x10, gw_age_s, int(now))
         body = hdr + payload
         crc = crc16_ccitt(body)
         pkt = body + struct.pack('<H', crc)
-        self.send_raw_lora(pkt, summary="COMM_BEACON #%d -> Node %d (Mawson RX %.1f dBm)" % (
-            self.tx_seq, node_id, gw_rssi_x10 / 10.0 if gw_rssi_x10 > -30000 else -120.0
+        tag = "COMM_REPLY" if is_reply else "COMM_BEACON"
+        self.send_raw_lora(pkt, summary="%s #%d -> Node %d (Mawson RX %.1f dBm)" % (
+            tag, self.tx_seq, node_id, gw_rssi_x10 / 10.0 if gw_rssi_x10 > -30000 else -120.0
         ))
 
     def maybe_send_background_heartbeat(self, now):
@@ -808,7 +810,15 @@ class Mx921GatewayDaemon(object):
 
         summary = "Node %d Type=0x%02X Seq=%d" % (node_id, pkt_type, seq)
 
-        if pkt_type == PKT_TYPE_DATA:
+        if pkt_type == PKT_TYPE_COMMISSION:
+            # Phone-initiated commissioning ping from Node -> immediately reply with Mawson's RX RSSI/SNR!
+            self.last_heartbeat_poll_ts = now
+            summary = "PHONE_PING #%d from Node %d (Mawson RX %.1f dBm, SNR %.1f dB)" % (
+                seq, node_id, float(rssi), float(snr)
+            )
+            self.send_commissioning_beacon(node_id, is_reply=True)
+
+        elif pkt_type == PKT_TYPE_DATA:
             # Record serial DATA RX timestamp so background heartbeat polls stay suppressed >= 1,500 ms
             self.last_serial_data_ts = now
             # Also extend heartbeat poll timer so we never poll right after a burst
@@ -1218,7 +1228,7 @@ class Mx921GatewayDaemon(object):
                     "action": "set_commissioning_mode",
                     "node_id": node_id,
                     "status": "ok",
-                    "message": "Field Commissioning Beacons %s" % ("ACTIVE (1 Hz continuous)" if en else "STOPPED")
+                    "message": "Field Commissioning Beacons %s" % ("ACTIVE (1/min)" if en else "STOPPED")
                 }
                 self.save_state()
 

@@ -85,6 +85,10 @@ static volatile float g_last_rx_rssi = -120.0f;
 static volatile float g_last_rx_snr = 0.0f;
 static volatile uint32_t g_last_rx_ms = 0;
 static volatile uint32_t g_comm_rx_count = 0;
+static volatile uint32_t g_comm_tx_count = 0;
+static volatile uint32_t g_ping_tx_start_ms = 0;
+static volatile uint32_t g_last_ping_rtt_ms = 0;
+static volatile bool g_send_phone_ping_flag = false;
 static volatile float g_gw_last_rssi = -120.0f;
 static volatile float g_gw_last_snr = 0.0f;
 static volatile uint16_t g_gw_rx_age_sec = 0xFFFF;
@@ -201,17 +205,19 @@ static void startCommissioningWifi() {
         const char *reh_str = (g_rehearsal_state == 2) ? "PASSED" :
                               (g_rehearsal_state == 3) ? "FAILED" :
                               (g_rehearsal_state == 1) ? "WOKEN" : "IDLE";
-        char json[512];
+        char json[560];
         snprintf(json, sizeof(json),
             "{\"node_id\":%u,\"sf\":%u,\"tx_dbm\":%d,\"rx_rssi\":%.1f,\"rx_snr\":%.1f,"
-            "\"rx_count\":%lu,\"rx_age_ms\":%lu,\"gw_rssi\":%.1f,\"gw_snr\":%.1f,"
+            "\"tx_count\":%lu,\"rx_count\":%lu,\"rtt_ms\":%lu,\"rx_age_ms\":%lu,"
+            "\"gw_rssi\":%.1f,\"gw_snr\":%.1f,"
             "\"gw_rx_age_s\":%u,\"gw_valid\":%s,\"epoch_utc\":%lu,\"wake_hour_utc\":%u,"
             "\"duration_min\":%u,\"holdoff_rem_s\":%u,\"vbat_mv\":5000,\"temp_c\":21.5,"
             "\"stay_awake\":%s,\"comm_wifi\":%s,\"rehearsal_state\":\"%s\","
             "\"next_wake_sec\":%lu,\"last_mx_info\":\"%s\"}",
             THIS_NODE_ID, g_current_sf, LORA_TX_POWER_MAX_DBM,
             (double)g_last_rx_rssi, (double)g_last_rx_snr,
-            (unsigned long)g_comm_rx_count, (unsigned long)rx_age,
+            (unsigned long)g_comm_tx_count, (unsigned long)g_comm_rx_count,
+            (unsigned long)g_last_ping_rtt_ms, (unsigned long)rx_age,
             (double)g_gw_last_rssi, (double)g_gw_last_snr,
             (unsigned)g_gw_rx_age_sec, g_gw_rx_valid ? "true" : "false",
             (unsigned long)now_sec, (unsigned)g_wake_hour,
@@ -220,6 +226,17 @@ static void startCommissioningWifi() {
             g_comm_wifi_running ? "true" : "false",
             reh_str, (unsigned long)calcSecondsUntilNextWake(), g_last_mx_info);
         g_commServer.send(200, "application/json", json);
+    });
+    g_commServer.on("/api/ping", HTTP_POST, []() {
+        g_send_phone_ping_flag = true;
+        if (xRadioTaskHandle != NULL) xTaskNotifyGive(xRadioTaskHandle);
+        g_commServer.send(200, "application/json", "{\"ok\":true}");
+    });
+    g_commServer.on("/api/reset_counts", HTTP_POST, []() {
+        g_comm_tx_count = 0;
+        g_comm_rx_count = 0;
+        g_last_ping_rtt_ms = 0;
+        g_commServer.send(200, "application/json", "{\"ok\":true}");
     });
     g_commServer.on("/api/repeater_test", HTTP_POST, []() {
         g_last_mx_info[0] = '\0';
@@ -478,9 +495,13 @@ void RadioTask(void *pvParameters) {
                                     uint8_t *payload = rx_buf + sizeof(mx921_header_t);
 
                                     if (hdr->pkt_type == PKT_TYPE_COMMISSION) {
-                                        // 1 Hz Commissioning beacon from Mawson carrying Mawson's RX RSSI/SNR + UTC epoch
+                                        // Commissioning beacon or reply from Mawson carrying Mawson's RX RSSI/SNR + UTC epoch
                                         g_comm_rx_count = g_comm_rx_count + 1;
                                         g_last_activity_ms = millis();
+                                        if (g_ping_tx_start_ms > 0 && (millis() - g_ping_tx_start_ms) < 5000UL) {
+                                            g_last_ping_rtt_ms = millis() - g_ping_tx_start_ms;
+                                            g_ping_tx_start_ms = 0;
+                                        }
                                         if (payload_len >= sizeof(mx921_comm_beacon_t)) {
                                             mx921_comm_beacon_t *cb = (mx921_comm_beacon_t *)payload;
                                             if (cb->gw_last_rssi_x10 > -30000) {
@@ -494,9 +515,11 @@ void RadioTask(void *pvParameters) {
                                                 settimeofday(&tv, NULL);
                                             }
                                         }
-                                        // Reply immediately with lightweight pong so Mawson measures our uplink too!
-                                        last_beacon_ms = millis();
-                                        sendAckPacket(CMD_ACK_COMMISSION_PONG, 0, g_current_sf);
+                                        // If unsolicited Mawson beacon (flags == 0), reply with pong; if reply to our phone ping (flags == 1), stop here!
+                                        if (hdr->flags == 0) {
+                                            last_beacon_ms = millis();
+                                            sendAckPacket(CMD_ACK_COMMISSION_PONG, 0, g_current_sf);
+                                        }
                                     } else if (hdr->pkt_type == PKT_TYPE_DATA) {
                                         // Operator/repeater serial traffic resets 10-min holdoff & suppresses beacons
                                         g_last_activity_ms = millis();
@@ -661,6 +684,35 @@ void RadioTask(void *pvParameters) {
             g_last_rf_tx_ms = done_ms;
             g_last_activity_ms = done_ms;
             g_last_serial_data_ms = done_ms;
+        }
+
+        // Phone-initiated commissioning ping (Pixel 7 -> ESP32 -> Mawson -> ESP32)
+        if (g_send_phone_ping_flag) {
+            g_send_phone_ping_flag = false;
+            uint8_t pbuf[sizeof(mx921_header_t) + sizeof(uint16_t)];
+            mx921_header_t *phdr = (mx921_header_t *)pbuf;
+            phdr->magic[0] = MX921_PKT_MAGIC_0;
+            phdr->magic[1] = MX921_PKT_MAGIC_1;
+            phdr->node_id = THIS_NODE_ID;
+            phdr->pkt_type = PKT_TYPE_COMMISSION;
+            phdr->seq = ++g_packet_seq;
+            phdr->flags = getPowerStateFlags();
+            uint16_t pcrc = mx921_crc16(pbuf, sizeof(mx921_header_t));
+            pbuf[sizeof(mx921_header_t)] = (uint8_t)(pcrc & 0xFF);
+            pbuf[sizeof(mx921_header_t) + 1] = (uint8_t)((pcrc >> 8) & 0xFF);
+
+            waitTurnaroundGuard();
+            g_ping_tx_start_ms = millis();
+            g_comm_tx_count = g_comm_tx_count + 1;
+            digitalWrite(PIN_USER_LED, HIGH);
+            radio.transmit(pbuf, sizeof(pbuf));
+            digitalWrite(PIN_USER_LED, LOW);
+            radio.finishTransmit();
+            radio.startReceive();
+            ulTaskNotifyTake(pdTRUE, 0);
+            g_last_rf_tx_ms = millis();
+            g_last_activity_ms = g_last_rf_tx_ms;
+            last_beacon_ms = g_last_rf_tx_ms;
         }
 
         // If Pixel 7 Commissioning App requested an end-to-end Mawson->Hendo->MX921 round-trip test,

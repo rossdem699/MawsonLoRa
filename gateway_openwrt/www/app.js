@@ -494,12 +494,12 @@
         if (elBtnToggleCommission) {
           if (currentCommissionMode) {
             elBtnToggleCommission.className = 'btn-toggle btn-lock-on';
-            if (elTxtCommission) elTxtCommission.textContent = 'BEACONS: ON (1 Hz)';
+            if (elTxtCommission) elTxtCommission.textContent = 'BEACONS: ON (1/min)';
             if (elTxtCommissionDesc) elTxtCommissionDesc.textContent = 'Stays ON until turned OFF';
           } else {
             elBtnToggleCommission.className = 'btn-toggle btn-lock-off';
             if (elTxtCommission) elTxtCommission.textContent = 'BEACONS: OFF';
-            if (elTxtCommissionDesc) elTxtCommissionDesc.textContent = '1 Hz traverse & Yagi align pings';
+            if (elTxtCommissionDesc) elTxtCommissionDesc.textContent = '1/min beacon (phone can also ping anytime)';
           }
         }
       }

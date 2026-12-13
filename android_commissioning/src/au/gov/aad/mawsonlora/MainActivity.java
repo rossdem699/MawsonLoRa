@@ -67,7 +67,9 @@ public class MainActivity extends Activity implements LocationListener {
     private volatile double hendoRssi = -120.0;
     private volatile double hendoSnr = 0.0;
     private volatile double peakRssi = -140.0;
+    private volatile long txCount = 0;
     private volatile long rxCount = 0;
+    private volatile long pingRttMs = 0;
     private volatile long rxAgeMs = 999999;
     private volatile double mawsonRssi = -120.0;
     private volatile double mawsonSnr = 0.0;
@@ -88,12 +90,16 @@ public class MainActivity extends Activity implements LocationListener {
     // Survey Logger State
     private String activeAntenna = "OMNI";
     private boolean autoLogEnabled = false;
+    private boolean autoPingEnabled = false;
     private boolean audioToneEnabled = false;
     private long lastAutoLogMs = 0;
+    private long lastAutoPingMs = 0;
     private final List<SurveyPoint> surveyPoints = new ArrayList<>();
 
     // Yagi 3-Point Bracket State
     private int bracketActiveSlot = 0; // 0=none, 1=Center, 2=Left, 3=Right, 4=Lock
+    private int bracketPingsSent = 0;
+    private long bracketLastSendMs = 0;
     private final List<Double> bracketSamples = new ArrayList<>();
     private long bracketLastRxCount = -1;
     private Double valCenter = null, valLeft = null, valRight = null, valLock = null;
@@ -104,7 +110,7 @@ public class MainActivity extends Activity implements LocationListener {
     // UI References
     private TextView tvConnBanner, tvHendoSig, tvMawsonSig, tvPeakSig, tvGpsInfo;
     private TextView tvSurveyCount, tvYagiHint, tvYagiVals, tvRepeaterStatus, tvRehearsalStatus, tvProdStatus;
-    private Button btnOmni, btnYagi, btnAutoLog, btnAudio;
+    private Button btnOmni, btnYagi, btnAutoLog, btnAutoPing, btnAudio;
     private Button btnCenter, btnLeft, btnRight, btnLock;
 
     private static class SurveyPoint {
@@ -152,9 +158,28 @@ public class MainActivity extends Activity implements LocationListener {
         tvPeakSig = makeText("PEAK HOLD: -- dBm   |   Pings: 0   |   SF9", 14, "#FACC15", true);
         tvGpsInfo = makeText("GPS: Waiting for satellite lock (works offline in Airplane Mode)...", 13, "#CBD5E1", false);
 
+        LinearLayout pingBtns = makeRow();
+        Button btnSendPing = makeBtn("Send Ping to Mawson", "#2563EB", v -> sendPhonePing());
+        btnAutoPing = makeBtn("Auto-Ping 2s: OFF", "#334155", v -> {
+            autoPingEnabled = !autoPingEnabled;
+            btnAutoPing.setText(autoPingEnabled ? "Auto-Ping 2s: ON" : "Auto-Ping 2s: OFF");
+            styleBtn(btnAutoPing, autoPingEnabled ? "#16A34A" : "#334155");
+            if (autoPingEnabled) {
+                lastAutoPingMs = 0;
+                sendPhonePing();
+            }
+        });
+        pingBtns.addView(btnSendPing, rowLp(1));
+        pingBtns.addView(spaceH(8));
+        pingBtns.addView(btnAutoPing, rowLp(1));
+
         LinearLayout rfBtns = makeRow();
-        Button btnResetPeak = makeBtn("Reset Peak", "#334155", v -> {
+        Button btnResetPeak = makeBtn("Reset Peak & Counts", "#334155", v -> {
             peakRssi = -140.0;
+            txCount = 0;
+            rxCount = 0;
+            pingRttMs = 0;
+            postEsp("/api/reset_counts", ok -> {});
             updateRfDisplay();
         });
         btnAudio = makeBtn("Audio Tone: OFF", "#334155", v -> {
@@ -170,6 +195,8 @@ public class MainActivity extends Activity implements LocationListener {
         rfCard.addView(tvMawsonSig);
         rfCard.addView(tvPeakSig);
         rfCard.addView(tvGpsInfo);
+        rfCard.addView(spaceV(8));
+        rfCard.addView(pingBtns);
         rfCard.addView(spaceV(8));
         rfCard.addView(rfBtns);
         root.addView(rfCard);
@@ -395,7 +422,9 @@ public class MainActivity extends Activity implements LocationListener {
                 espConnected = true;
                 hendoRssi = j.optDouble("rx_rssi", -120.0);
                 hendoSnr = j.optDouble("rx_snr", 0.0);
+                txCount = j.optLong("tx_count", 0);
                 long newCount = j.optLong("rx_count", 0);
+                pingRttMs = j.optLong("rtt_ms", 0);
                 rxAgeMs = j.optLong("rx_age_ms", 999999);
                 mawsonRssi = j.optDouble("gw_rssi", -120.0);
                 mawsonSnr = j.optDouble("gw_snr", 0.0);
@@ -474,7 +503,10 @@ public class MainActivity extends Activity implements LocationListener {
         }
 
         String pk = (peakRssi > -139.0) ? String.format(Locale.US, "%.1f dBm", peakRssi) : "--";
-        tvPeakSig.setText(String.format(Locale.US, "PEAK HOLD: %s   |   Pings: %d   |   SF%d", pk, rxCount, currentSf));
+        String pct = (txCount > 0) ? String.format(Locale.US, " (%.0f%%)", Math.min(100.0, (rxCount * 100.0) / txCount)) : "";
+        String rtt = (pingRttMs > 0) ? (pingRttMs + "ms") : "--";
+        tvPeakSig.setText(String.format(Locale.US, "SENT: %d  |  RECV: %d%s  |  RTT: %s  |  PEAK: %s",
+                txCount, rxCount, pct, rtt, pk));
 
         if (hasGps) {
             tvGpsInfo.setText(String.format(Locale.US,
@@ -484,13 +516,29 @@ public class MainActivity extends Activity implements LocationListener {
     }
 
     private void updateCountdownUi() {
-        if (rehearsalEndMs > System.currentTimeMillis()) {
-            long remSec = (rehearsalEndMs - System.currentTimeMillis()) / 1000L;
+        long now = System.currentTimeMillis();
+        if (rehearsalEndMs > now) {
+            long remSec = (rehearsalEndMs - now) / 1000L;
             tvRehearsalStatus.setText(String.format(Locale.US,
                     "🌙 Sleeping (~1 mA)... Auto-wake in %02d:%02d (reconnecting automatically)",
                     remSec / 60, remSec % 60));
             tvRehearsalStatus.setTextColor(Color.parseColor("#38BDF8"));
         }
+        // Drive phone-initiated Auto-Ping (every 2.0s) or Yagi Bracket 5-ping burst (every 1.4s)
+        if (espConnected) {
+            if (bracketActiveSlot != 0 && bracketPingsSent < 5 && (now - bracketLastSendMs) >= 1400L) {
+                bracketLastSendMs = now;
+                bracketPingsSent++;
+                sendPhonePing();
+            } else if (bracketActiveSlot == 0 && autoPingEnabled && (now - lastAutoPingMs) >= 2000L) {
+                lastAutoPingMs = now;
+                sendPhonePing();
+            }
+        }
+    }
+
+    private void sendPhonePing() {
+        postEsp("/api/ping", ok -> {});
     }
 
     private void playRssiTone(double rssi) {
@@ -566,15 +614,17 @@ public class MainActivity extends Activity implements LocationListener {
 
     // --- STAGE 2: Guided 4-Step Yagi Bracket Tuner ---
     private void startBracketCapture(int slot) {
-        if (!espConnected || rxAgeMs > 10000) {
-            tvYagiHint.setText("Waiting for live Mawson 1 Hz Beacons before measuring...");
+        if (!espConnected) {
+            tvYagiHint.setText("Connect to ESP32 Wi-Fi ('MawsonLoRa-Field') first...");
             return;
         }
         bracketActiveSlot = slot;
+        bracketPingsSent = 0;
+        bracketLastSendMs = 0;
         bracketSamples.clear();
         bracketLastRxCount = rxCount;
         String name = (slot == 1) ? "CENTER" : (slot == 2) ? "LEFT" : (slot == 3) ? "RIGHT" : "FINAL LOCK";
-        tvYagiHint.setText("Hold steady! Averaging 5 pings for " + name + " (0/5)...");
+        tvYagiHint.setText("Hold steady! Sending 5 pings to Mawson for " + name + " (0/5)...");
         tvYagiHint.setTextColor(Color.parseColor("#38BDF8"));
     }
 
