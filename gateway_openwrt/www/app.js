@@ -34,6 +34,8 @@
   const elBtnSf11 = document.getElementById('btnSf11');
   const elTxtSfDesc = document.getElementById('txtSfDesc');
 
+  const elBtnWakeNow = document.getElementById('btnWakeNow');
+  const elBtnBannerWakeNow = document.getElementById('btnBannerWakeNow');
   const elBtnResetPing = document.getElementById('btnResetPing');
   const elTxtResetPing = document.getElementById('txtResetPing');
   const elTxtPingDesc = document.getElementById('txtPingDesc');
@@ -786,6 +788,73 @@
     await sendTrackedControlAction('ping_node', {}, 'PING Node ' + currentNodeId, true);
   }
 
+  // One-Click Hardware Wake-on-LoRa Handler (300-symbol preamble -> SX1262 DIO1 EXT0)
+  async function wakeNodeNow() {
+    if (activeSerialAbort) {
+      try { activeSerialAbort.abort(); } catch (e) { /* ignore */ }
+      activeSerialAbort = null;
+    }
+    trackedCtrlCmd = null;
+    clearWaitTimersOnly();
+    setInputsDisabled(false);
+
+    if (elTxtPingDesc) {
+      elTxtPingDesc.textContent = '⚡ Sending 1.2s Wake-on-LoRa preamble to Node ' + currentNodeId + '...';
+      elTxtPingDesc.className = 'sub-text';
+    }
+    appendTerminal('WAKE ➔', 'Transmitting 300-symbol Wake-on-LoRa preamble (+WAKE) to Node ' + currentNodeId + ' (SF' + currentSf + ')');
+
+    const wakeAttemptCapMs = 5200;
+    const wakeMaxAttempts = 2;
+    const wakeHardCapMs = (wakeAttemptCapMs * wakeMaxAttempts) + 500;
+
+    startBoundedWait({
+      kind: 'ping',
+      label: 'Wake Node ' + currentNodeId,
+      attemptCapMs: wakeAttemptCapMs,
+      maxAttempts: wakeMaxAttempts,
+      hardTotalCapMs: wakeHardCapMs,
+      pillBusyText: '⚡ Waking Hendo...',
+      pillWaitText: '🔵 Awaiting Wake ACK...',
+      initialMessage: 'Transmitting 1.2s Wake-on-LoRa preamble to Node ' + currentNodeId + ' (SF' + currentSf + ')...',
+      waitMessage: 'Waiting for Mount Henderson ESP32 to boot and send wake ACK (~2-3s)...',
+      onTimeout: function () {
+        trackedCtrlCmd = null;
+        if (elTxtPingDesc) {
+          elTxtPingDesc.textContent = '⚠️ Wake timed out — check link or try again';
+          elTxtPingDesc.className = 'sub-text text-danger';
+        }
+        appendTerminal('TIMEOUT', 'Wake-on-LoRa timed out — no wake ACK from Node ' + currentNodeId);
+      }
+    });
+
+    try {
+      const res = await fetch(API_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'wake_node', node_id: currentNodeId })
+      });
+      const data = await res.json();
+      if (data && data.success && data.command) {
+        trackedCtrlCmd = {
+          id: data.command.id,
+          action: 'wake_node',
+          nodeId: currentNodeId,
+          label: 'Wake Node ' + currentNodeId,
+          isPing: true,
+          maxAttempts: wakeMaxAttempts
+        };
+        scheduleNextPoll();
+      } else {
+        trackedCtrlCmd = null;
+        finishWaitError((data && data.error) || 'Failed queueing wake command');
+      }
+    } catch (err) {
+      trackedCtrlCmd = null;
+      finishWaitTimeout('TIMEOUT — NO REPLY (Gateway unreachable)', wakeAttemptCapMs + ' ms');
+    }
+  }
+
   // Execute Serial Request (Auto-Query or Direct Command) with strict hard cap
   async function runSerialTransaction(payload, desc, txLogLine, customCapMs) {
     if (activeWaitCtx) return;
@@ -1019,6 +1088,18 @@
     updateSfButtons(11);
     sendTrackedControlAction('set_sf', { sf: 11 }, 'Switch to SF11 Storm', false);
   });
+
+  if (elBtnWakeNow) {
+    elBtnWakeNow.addEventListener('click', function () {
+      wakeNodeNow();
+    });
+  }
+
+  if (elBtnBannerWakeNow) {
+    elBtnBannerWakeNow.addEventListener('click', function () {
+      wakeNodeNow();
+    });
+  }
 
   if (elBtnResetPing) {
     elBtnResetPing.addEventListener('click', function () {

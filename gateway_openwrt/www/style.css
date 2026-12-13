@@ -1451,3 +1451,42 @@ progress.mx-progress-bar:indeterminate {
     font-size: 10px;
   }
 }
+
+/* Hardware Wake-on-LoRa Button */
+.wake-ping-group {
+  display: flex;
+  gap: 6px;
+  align-items: stretch;
+}
+
+.btn-wake-now {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 193, 7, 0.7);
+  background: linear-gradient(135deg, rgba(255, 171, 0, 0.28), rgba(255, 111, 0, 0.35));
+  color: #ffd54f;
+  font-weight: 700;
+  font-size: 13px;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  white-space: nowrap;
+}
+
+.btn-wake-now:hover {
+  background: linear-gradient(135deg, rgba(255, 171, 0, 0.45), rgba(255, 111, 0, 0.55));
+  color: #fff;
+  box-shadow: 0 0 14px rgba(255, 171, 0, 0.35);
+}
+
+.btn-wake-now:active {
+  transform: scale(0.98);
+}
+
+.btn-wake-banner {
+  margin-left: auto;
+  flex-shrink: 0;
+}

@@ -630,6 +630,12 @@ def handle_post_request(req):
     elif action == 'select_node':
         return (200, queue_command('select_node', node_id))
 
+    elif action == 'wake_node':
+        return (200, queue_command('wake_node', node_id))
+
+    elif action == 'sleep_now':
+        return (200, queue_command('sleep_now', node_id, {'minutes': int(req.get('minutes', 5))}))
+
     elif action == 'mx921_esc':
         budget = min(float(req.get('max_wait', SINGLE_CMD_MAX_SEC)), SINGLE_CMD_MAX_SEC)
         return (200, send_esc_to_radio(max_total_sec=budget))

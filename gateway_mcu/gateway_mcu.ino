@@ -2,8 +2,15 @@
  * Mawson MX921 LoRa Repeater Bridge — Gateway MCU Firmware
  * Target: Duinotech XC-4394 (ATmega328P + SX1276 LoRa Shield)
  * Serial Port: Connected to OpenWrt AR9331 (/dev/ttyATH0) at 115200 baud.
+ *
+ * Description:
+ * Minimal, transparent LoRa-to-UART bridge.
+ * Passes framed packets between SX1276 SPI and OpenWrt AR9331.
+ * Supports dynamic Spreading Factor switching (+SF:9 / +SF:11) via serial commands.
+ * Keeps SRAM consumption minimal (< 700 bytes) to guarantee rock-solid stability on ATmega328P (2KB SRAM).
  */
 
+#include <Arduino.h>
 #include <SPI.h>
 #include <LoRa.h>
 
@@ -19,9 +26,14 @@
 #define LORA_CR          5          // 4/5
 #define LORA_SYNC_WORD   0x12       // Private Sync Word 0x12
 #define LORA_PREAMBLE    8
+#define LORA_WAKE_PREAMBLE 300      // 300 symbols (~1.23s at SF9) for SX1262 RxDutyCycle Wake-on-LoRa
 
 #define SERIAL_BAUD      115200
 #define TURNAROUND_MS    25UL       // 25 ms RX-to-TX turnaround guard (20-30 ms)
+
+// Max packet size = 189 bytes (7 header + 180 payload + 2 CRC)
+// 189 bytes * 2 = 378 hex characters.
+// Buffer: "+TX:" (4) + 378 hex + "\r\n\0" (3) = 385 bytes.
 #define RX_BUFFER_MAX    400
 
 static char serialBuf[RX_BUFFER_MAX];
@@ -60,7 +72,7 @@ void processIncomingLoRa() {
   }
 }
 
-void handleTxCommand(const char* hexStr, uint16_t hexLen) {
+void handleTxCommand(const char* hexStr, uint16_t hexLen, bool longWakePreamble) {
   if (hexLen % 2 != 0 || hexLen == 0) {
     Serial.println(F("+ERR:INVALID_HEX_LEN"));
     return;
@@ -72,19 +84,30 @@ void handleTxCommand(const char* hexStr, uint16_t hexLen) {
     delay(TURNAROUND_MS - sinceRx);
   }
 
+  if (longWakePreamble) {
+    LoRa.setPreambleLength(LORA_WAKE_PREAMBLE);
+  }
+
   uint16_t byteCount = hexLen / 2;
   LoRa.beginPacket();
   for (uint16_t i = 0; i < byteCount; i++) {
     uint8_t hi = hexNibble(hexStr[i * 2]);
     uint8_t lo = hexNibble(hexStr[i * 2 + 1]);
     if (hi == 0xFF || lo == 0xFF) {
+      if (longWakePreamble) LoRa.setPreambleLength(LORA_PREAMBLE);
       Serial.println(F("+ERR:INVALID_HEX_CHAR"));
       return;
     }
     LoRa.write((hi << 4) | lo);
   }
   LoRa.endPacket();
-  Serial.print(F("+OK:TX_DONE,"));
+
+  if (longWakePreamble) {
+    LoRa.setPreambleLength(LORA_PREAMBLE);
+    Serial.print(F("+OK:WAKE_DONE,"));
+  } else {
+    Serial.print(F("+OK:TX_DONE,"));
+  }
   Serial.println(byteCount);
 }
 
@@ -106,7 +129,9 @@ void processSerialInput() {
       if (serialBufIdx > 0) {
         serialBuf[serialBufIdx] = '\0';
         if (strncmp(serialBuf, "+TX:", 4) == 0) {
-          handleTxCommand(serialBuf + 4, serialBufIdx - 4);
+          handleTxCommand(serialBuf + 4, serialBufIdx - 4, false);
+        } else if (strncmp(serialBuf, "+WAKE:", 6) == 0) {
+          handleTxCommand(serialBuf + 6, serialBufIdx - 6, true);
         } else if (strncmp(serialBuf, "+SF:", 4) == 0) {
           uint8_t sf = (uint8_t)atoi(serialBuf + 4);
           handleSetSf(sf);

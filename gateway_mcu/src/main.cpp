@@ -26,6 +26,7 @@
 #define LORA_CR          5          // 4/5
 #define LORA_SYNC_WORD   0x12       // Private Sync Word 0x12
 #define LORA_PREAMBLE    8
+#define LORA_WAKE_PREAMBLE 300      // 300 symbols (~1.23s at SF9) for SX1262 RxDutyCycle Wake-on-LoRa
 
 #define SERIAL_BAUD      115200
 #define TURNAROUND_MS    25UL       // 25 ms RX-to-TX turnaround guard (20-30 ms)
@@ -71,7 +72,7 @@ void processIncomingLoRa() {
   }
 }
 
-void handleTxCommand(const char* hexStr, uint16_t hexLen) {
+void handleTxCommand(const char* hexStr, uint16_t hexLen, bool longWakePreamble) {
   if (hexLen % 2 != 0 || hexLen == 0) {
     Serial.println(F("+ERR:INVALID_HEX_LEN"));
     return;
@@ -83,19 +84,30 @@ void handleTxCommand(const char* hexStr, uint16_t hexLen) {
     delay(TURNAROUND_MS - sinceRx);
   }
 
+  if (longWakePreamble) {
+    LoRa.setPreambleLength(LORA_WAKE_PREAMBLE);
+  }
+
   uint16_t byteCount = hexLen / 2;
   LoRa.beginPacket();
   for (uint16_t i = 0; i < byteCount; i++) {
     uint8_t hi = hexNibble(hexStr[i * 2]);
     uint8_t lo = hexNibble(hexStr[i * 2 + 1]);
     if (hi == 0xFF || lo == 0xFF) {
+      if (longWakePreamble) LoRa.setPreambleLength(LORA_PREAMBLE);
       Serial.println(F("+ERR:INVALID_HEX_CHAR"));
       return;
     }
     LoRa.write((hi << 4) | lo);
   }
   LoRa.endPacket();
-  Serial.print(F("+OK:TX_DONE,"));
+
+  if (longWakePreamble) {
+    LoRa.setPreambleLength(LORA_PREAMBLE);
+    Serial.print(F("+OK:WAKE_DONE,"));
+  } else {
+    Serial.print(F("+OK:TX_DONE,"));
+  }
   Serial.println(byteCount);
 }
 
@@ -117,7 +129,9 @@ void processSerialInput() {
       if (serialBufIdx > 0) {
         serialBuf[serialBufIdx] = '\0';
         if (strncmp(serialBuf, "+TX:", 4) == 0) {
-          handleTxCommand(serialBuf + 4, serialBufIdx - 4);
+          handleTxCommand(serialBuf + 4, serialBufIdx - 4, false);
+        } else if (strncmp(serialBuf, "+WAKE:", 6) == 0) {
+          handleTxCommand(serialBuf + 6, serialBufIdx - 6, true);
         } else if (strncmp(serialBuf, "+SF:", 4) == 0) {
           uint8_t sf = (uint8_t)atoi(serialBuf + 4);
           handleSetSf(sf);

@@ -24,6 +24,8 @@
 #include <sys/time.h>
 #include <esp_sleep.h>
 #include "driver/uart.h"
+#include "driver/gpio.h"
+#include "driver/rtc_io.h"
 #include "mx921_packet.h"
 
 // Heltec Wireless Stick Lite V3 Hardware Pinout
@@ -453,8 +455,8 @@ void RadioTask(void *pvParameters) {
     Serial.printf("[RadioTask] SX1262 Ready: 916.8 MHz, BW 125 kHz, SF%u, CR 4/5, Sync 0x12, TX %d dBm\n",
                   g_current_sf, LORA_TX_POWER_MAX_DBM);
 
-    // Bench beacon timer
-    uint32_t last_beacon_ms = millis();
+    // Bench/wake beacon timer: on Wake-on-LoRa or boot, send first ACK immediately (~1s)
+    uint32_t last_beacon_ms = millis() - 9500UL;
 
     while (1) {
         // Wait for DIO1 notification or timeout (20ms tick)
@@ -726,11 +728,35 @@ void RadioTask(void *pvParameters) {
         // Coordinated Deep-Sleep Transition on Core 0 (sole owner of SX1262 SPI)
         if (g_sleep_request_sec > 0 && uxQueueMessagesWaiting(xSerialTxQueue) == 0) {
             uint32_t sleep_sec = g_sleep_request_sec;
-            Serial.printf("[RadioTask] Sending pre-sleep ACK and sleeping for %lu s...\n", (unsigned long)sleep_sec);
+            Serial.printf("[RadioTask] Sending pre-sleep ACK and entering Wake-on-LoRa Deep Sleep (%lu s)...\n", (unsigned long)sleep_sec);
             sendAckPacket(CMD_ACK_SLEEP_NOTICE, 0, g_current_sf);
             stopCommissioningWifi();
             setVext(false);
-            radio.sleep();
+
+            // Arm SX1262 Hardware RxDutyCycle (Wake-on-LoRa) for 300-symbol wake preamble.
+            // Ensure sleep_us < preamble_time AND (sleep_us + 2*rx_us) > preamble_time + sync so
+            // even a symbol-0 catch never hits header timeout before RX_DONE fires DIO1.
+            radio.clearDio1Action();
+            uint32_t rx_us    = (g_current_sf == 11) ? 720000UL : 180000UL;
+            uint32_t sleep_us = (g_current_sf == 11) ? 3800000UL : 950000UL;
+            int dc_res = radio.startReceiveDutyCycle(rx_us, sleep_us);
+            Serial.printf("[RadioTask] SX1262 RxDutyCycle(rx=%luus, sleep=%luus) = %d\n",
+                          (unsigned long)rx_us, (unsigned long)sleep_us, dc_res);
+            Serial.flush();
+            if (dc_res == RADIOLIB_ERR_NONE) {
+                // Hold NSS & RST HIGH across ESP32-S3 deep sleep so SX1262 stays armed
+                gpio_set_level((gpio_num_t)PIN_LORA_NSS, 1);
+                gpio_set_level((gpio_num_t)PIN_LORA_RST, 1);
+                gpio_hold_en((gpio_num_t)PIN_LORA_NSS);
+                gpio_hold_en((gpio_num_t)PIN_LORA_RST);
+                gpio_deep_sleep_hold_en();
+                rtc_gpio_pulldown_en(GPIO_NUM_14);
+                rtc_gpio_pullup_dis(GPIO_NUM_14);
+                esp_sleep_enable_ext0_wakeup(GPIO_NUM_14, 1);
+            } else {
+                radio.sleep();
+            }
+
             esp_sleep_enable_timer_wakeup((uint64_t)sleep_sec * 1000000ULL);
             esp_deep_sleep_start();
         }
@@ -867,8 +893,14 @@ void PowerManagerTask(void *pvParameters) {
 /* System Setup & FreeRTOS Startup                                           */
 /* ========================================================================= */
 void setup() {
+    // Release any GPIO holds from SX1262 Wake-on-LoRa Deep Sleep before initializing SPI
+    gpio_deep_sleep_hold_dis();
+    gpio_hold_dis((gpio_num_t)PIN_LORA_NSS);
+    gpio_hold_dis((gpio_num_t)PIN_LORA_RST);
+    rtc_gpio_deinit(GPIO_NUM_14);
+
     Serial.begin(115200);
-    delay(1000);
+    delay(300);
 
     pinMode(PIN_USER_LED, OUTPUT);
     digitalWrite(PIN_USER_LED, LOW);
@@ -877,8 +909,12 @@ void setup() {
     // Power up MAX3232 transceiver via switched Vext (LOW = ON)
     setVext(true);
 
+    esp_sleep_wakeup_cause_t wake_cause = esp_sleep_get_wakeup_cause();
     Serial.println(F("\n======================================================="));
     Serial.println(F(" Mawson MX921 RS-232-over-LoRa Bridge — Heltec WSL V3  "));
+    Serial.printf(" Wake Cause: %d (%s)\n", (int)wake_cause,
+                  wake_cause == ESP_SLEEP_WAKEUP_EXT0 ? "WAKE-ON-LORA DIO1" :
+                  wake_cause == ESP_SLEEP_WAKEUP_TIMER ? "RTC TIMER" : "COLD BOOT");
     Serial.println(F("======================================================="));
 
     loadConfig();

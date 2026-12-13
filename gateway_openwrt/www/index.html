@@ -87,14 +87,20 @@
             <span class="sub-text" id="txtSfDesc">60s dead-man fallback on switch</span>
           </div>
 
-          <!-- Item 6: One-Click Reset Timer / Ping Node -->
+          <!-- Item 6: One-Click Wake-on-LoRa & Ping Recovery -->
           <div class="bar-item action-item">
-            <span class="item-label">LINK PROBE &amp; RECOVERY</span>
-            <button type="button" id="btnResetPing" class="btn-ping-reset" title="Immediately cancel any stuck wait timer and send a single lightweight LoRa PING packet">
-              <span class="ping-icon" id="iconResetPing">📡</span>
-              <span id="txtResetPing">Reset Timer / Ping Node</span>
-            </button>
-            <span class="sub-text" id="txtPingDesc">Clears wait &amp; probes active SF</span>
+            <span class="item-label">WAKE &amp; LINK RECOVERY</span>
+            <div class="wake-ping-group">
+              <button type="button" id="btnWakeNow" class="btn-wake-now" title="Transmit 1.2s Wake-on-LoRa preamble (300 symbols) to wake Mount Henderson from deep sleep in ~2 seconds">
+                <span>⚡</span>
+                <span id="txtWakeNow">Wake Hendo Now</span>
+              </button>
+              <button type="button" id="btnResetPing" class="btn-ping-reset" title="Immediately cancel any stuck wait timer and send a single lightweight LoRa PING packet">
+                <span class="ping-icon" id="iconResetPing">📡</span>
+                <span id="txtResetPing">Ping</span>
+              </button>
+            </div>
+            <span class="sub-text" id="txtPingDesc">Wakes sleeping node or probes link</span>
           </div>
 
           <!-- Item 7: Latching Field Commissioning 1/min Beacons -->
@@ -127,8 +133,9 @@
             <span class="sleep-guard-icon">🌙</span>
             <div class="sleep-guard-content">
               <strong>SLEEPING / UNREACHABLE:</strong>
-              <span id="txtSleepGuardMsg">No ACK received within the heartbeat window (or activity holdoff reached 0 without Stay Awake locked). Wait until the next wake window or click <strong>Reset Timer / Ping Node</strong> to probe the link.</span>
+              <span id="txtSleepGuardMsg">Mount Henderson is in deep sleep (SX1262 Wake-on-LoRa armed). Click <strong>⚡ Wake Hendo Now</strong> to wake it in ~2 seconds.</span>
             </div>
+            <button type="button" id="btnBannerWakeNow" class="btn-wake-now btn-wake-banner">⚡ Wake Hendo Now</button>
           </div>
 
           <!-- Step-by-Step Live Progress / Feedback Banner -->

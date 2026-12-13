@@ -433,10 +433,10 @@ class Mx921GatewayDaemon(object):
             if 0.0 <= since_rx < RX_TX_TURNAROUND_SEC:
                 time.sleep(RX_TX_TURNAROUND_SEC - since_rx)
 
-    def send_raw_lora(self, payload_bytes, summary=""):
+    def send_raw_lora(self, payload_bytes, summary="", tx_prefix="+TX"):
         self.wait_rx_tx_turnaround()
         hex_data = "".join(["%02X" % (b if isinstance(b, int) else ord(b)) for b in payload_bytes])
-        cmd = "+TX:%s\r\n" % hex_data
+        cmd = "%s:%s\r\n" % (tx_prefix, hex_data)
         if self.fd is not None:
             try:
                 os.write(self.fd, cmd.encode('ascii') if sys.version_info[0] >= 3 else cmd)
@@ -447,6 +447,19 @@ class Mx921GatewayDaemon(object):
         else:
             self.last_rf_tx_ts = time.time()
             self.log_packet("TX(mock)", hex_data, summary)
+
+    def send_wake_packet(self, node_id=None, summary=""):
+        if node_id is None:
+            node_id = self.active_node_id
+        self.tx_seq = (self.tx_seq + 1) & 0xFFFF
+        hdr = struct.pack('<2sBBHB', MX_MAGIC, node_id, PKT_TYPE_PING, self.tx_seq, 0)
+        crc = crc16_ccitt(hdr)
+        full_packet = hdr + struct.pack('<H', crc)
+        self.send_raw_lora(
+            full_packet,
+            summary or ("WAKE_ON_LORA (300 sym) -> Node %d (SF%d)" % (node_id, self.current_sf)),
+            tx_prefix="+WAKE"
+        )
 
     def send_mcu_cmd(self, cmd_str):
         if self.fd is not None:
@@ -513,7 +526,12 @@ class Mx921GatewayDaemon(object):
         attempt = cmd["attempt"]
         max_attempts = cmd["max_attempts"]
         suffix = " (attempt %d/%d)" % (attempt, max_attempts) if max_attempts > 1 else ""
-        if cmd["pkt_kind"] == "ping":
+        if cmd["pkt_kind"] == "wake":
+            self.send_wake_packet(
+                cmd["node_id"],
+                summary=(cmd["summary"] + suffix)
+            )
+        elif cmd["pkt_kind"] == "ping":
             self.send_ping_packet(
                 cmd["node_id"],
                 summary=(cmd["summary"] + suffix)
@@ -530,21 +548,23 @@ class Mx921GatewayDaemon(object):
 
     def start_tracked_command(self, req_id, action, node_id, pkt_kind, cmd_id=0,
                               p1=0, p2=0, p3=0, max_retries=CTRL_MAX_RETRIES,
-                              summary="", meta=None):
+                              summary="", meta=None, timeout_sec=None):
         now = time.time()
         max_attempts = 1 + int(max_retries)
+        eff_timeout = float(timeout_sec) if timeout_sec is not None else CTRL_ATTEMPT_TIMEOUT_SEC
         cmd = {
             "id": req_id,
             "action": action,
             "node_id": int(node_id),
             "pkt_kind": pkt_kind,
             "cmd_id": cmd_id,
-            "expected_ack": PKT_TYPE_PING if pkt_kind == "ping" else cmd_id,
+            "expected_ack": PKT_TYPE_PING if pkt_kind in ("ping", "wake") else cmd_id,
             "p1": int(p1),
             "p2": int(p2),
             "p3": int(p3),
             "attempt": 1,
             "max_attempts": max_attempts,
+            "timeout_sec": eff_timeout,
             "started_ts": now,
             "attempt_start_ts": now,
             "summary": summary or ("%s -> Node %d" % (action, node_id)),
@@ -558,7 +578,7 @@ class Mx921GatewayDaemon(object):
             "status": "pending",
             "attempt": 1,
             "max_attempts": max_attempts,
-            "timeout_ms": int(CTRL_ATTEMPT_TIMEOUT_SEC * 1000),
+            "timeout_ms": int(eff_timeout * 1000),
             "started_epoch": now,
             "elapsed_ms": 0,
             "attempt_elapsed_ms": 0,
@@ -616,7 +636,8 @@ class Mx921GatewayDaemon(object):
                 summary="PING_STATUS_FALLBACK -> Node %d (SF%d)" % (cmd["node_id"], self.current_sf)
             )
 
-        if attempt_elapsed < CTRL_ATTEMPT_TIMEOUT_SEC:
+        eff_timeout = cmd.get("timeout_sec", CTRL_ATTEMPT_TIMEOUT_SEC)
+        if attempt_elapsed < eff_timeout:
             return
 
         if cmd["attempt"] < cmd["max_attempts"]:
@@ -731,6 +752,13 @@ class Mx921GatewayDaemon(object):
             return
 
         if (now - self.last_heartbeat_poll_ts) < HEARTBEAT_POLL_INTERVAL_SEC:
+            return
+
+        # Do NOT transmit background HEARTBEAT_PING while node is in deep sleep
+        # (prevents accidental Wake-on-LoRa triggers; node sends an immediate ACK on wake)
+        active_node = self.state["nodes"].get(str(self.active_node_id))
+        if active_node and active_node.get("sleeping_or_unreachable"):
+            self.last_heartbeat_poll_ts = now
             return
 
         self.last_heartbeat_poll_ts = now
@@ -927,7 +955,7 @@ class Mx921GatewayDaemon(object):
                 if self.pending_cmd and self.pending_cmd["node_id"] == node_id:
                     pcmd = self.pending_cmd
                     ping_matched = (
-                        pcmd["pkt_kind"] == "ping" and
+                        pcmd["pkt_kind"] in ("ping", "wake") and
                         cmd_ack in (PKT_TYPE_PING, CMD_ACK_PERIODIC_BEACON, CMD_REQ_STATUS)
                     )
                     ctrl_matched = (pcmd["pkt_kind"] == "ctrl" and cmd_ack == pcmd["expected_ack"])
@@ -1187,6 +1215,33 @@ class Mx921GatewayDaemon(object):
                     pkt_kind="ping",
                     max_retries=0,
                     summary="WEB_PING -> Node %d (SF%d)" % (node_id, self.current_sf)
+                )
+
+            elif action == "wake_node":
+                # Hardware Wake-on-LoRa: transmit 300-symbol preamble (+WAKE:) to trigger SX1262 DIO1 EXT0
+                self.pending_sf_switch = None
+                self.pending_cmd = None
+                self.start_tracked_command(
+                    req_id=req_id,
+                    action="wake_node",
+                    node_id=node_id,
+                    pkt_kind="wake",
+                    max_retries=1,
+                    timeout_sec=5.0,
+                    summary="WAKE_ON_LORA (300 sym) -> Node %d (SF%d)" % (node_id, self.current_sf)
+                )
+
+            elif action == "sleep_now":
+                mins = int(params.get("minutes", 5))
+                self.start_tracked_command(
+                    req_id=req_id,
+                    action="sleep_now",
+                    node_id=node_id,
+                    pkt_kind="ctrl",
+                    cmd_id=CMD_SLEEP_NOW,
+                    p1=mins,
+                    max_retries=1,
+                    summary="CMD_SLEEP_NOW (%dm) -> Node %d" % (mins, node_id)
                 )
 
             elif action == "set_maintenance_lock":
