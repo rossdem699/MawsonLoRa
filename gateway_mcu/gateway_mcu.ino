@@ -13,6 +13,7 @@
 #include <Arduino.h>
 #include <SPI.h>
 #include <LoRa.h>
+#include <avr/wdt.h>
 
 // Duinotech XC-4394 / Dragino LoRa Shield pinout on ATmega328P
 #define LORA_CS_PIN      10
@@ -100,7 +101,9 @@ void handleTxCommand(const char* hexStr, uint16_t hexLen, bool longWakePreamble)
     }
     LoRa.write((hi << 4) | lo);
   }
+  wdt_reset();
   LoRa.endPacket();
+  wdt_reset();
 
   if (longWakePreamble) {
     LoRa.setPreambleLength(LORA_PREAMBLE);
@@ -152,6 +155,7 @@ void processSerialInput() {
 }
 
 void setup() {
+  wdt_disable();
   Serial.begin(SERIAL_BAUD);
   delay(100);
   Serial.println(F("+INIT:Mawson_XC4394_Bridge_v2.0"));
@@ -176,9 +180,13 @@ void setup() {
 
   Serial.print(F("+OK:LORA_READY,SF="));
   Serial.println(currentSF);
+
+  // Enable 8-second hardware watchdog timer (auto-reboots on SX1276 SPI hang)
+  wdt_enable(WDTO_8S);
 }
 
 void loop() {
+  wdt_reset();
   processIncomingLoRa();
   processSerialInput();
 }

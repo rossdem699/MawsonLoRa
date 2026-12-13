@@ -23,6 +23,7 @@
 #include <WebServer.h>
 #include <sys/time.h>
 #include <esp_sleep.h>
+#include <esp_task_wdt.h>
 #include "driver/uart.h"
 #include "driver/gpio.h"
 #include "driver/rtc_io.h"
@@ -458,7 +459,11 @@ void RadioTask(void *pvParameters) {
     // Bench/wake beacon timer: on Wake-on-LoRa or boot, send first ACK immediately (~1s)
     uint32_t last_beacon_ms = millis() - 9500UL;
 
+    // Subscribe RadioTask to the 30s hardware Task Watchdog (auto-reboots on SPI/SX1262 hang)
+    esp_task_wdt_add(NULL);
+
     while (1) {
+        esp_task_wdt_reset();
         // Wait for DIO1 notification or timeout (20ms tick)
         uint32_t ulNotificationValue = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
 
@@ -757,6 +762,7 @@ void RadioTask(void *pvParameters) {
                 radio.sleep();
             }
 
+            esp_task_wdt_delete(NULL);
             esp_sleep_enable_timer_wakeup((uint64_t)sleep_sec * 1000000ULL);
             esp_deep_sleep_start();
         }
@@ -836,8 +842,17 @@ void PowerManagerTask(void *pvParameters) {
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(1000));
 
-        // 1. If Maintenance Lock OR active Commissioning Wi-Fi is ON, stay awake
-        if (g_stay_awake_lock || g_comm_wifi_running) {
+        // 1. If Maintenance Lock is ON, auto-release after 24 hours of zero LoRa/serial activity
+        //    so Hendo can never be accidentally left awake all winter.
+        if (g_stay_awake_lock) {
+            if ((millis() - g_last_activity_ms) >= (24UL * 3600UL * 1000UL)) {
+                Serial.println("[PowerManager] 24h idle safety cap reached -> auto-releasing STAY AWAKE!");
+                saveStayAwake(false);
+            } else {
+                continue;
+            }
+        }
+        if (g_comm_wifi_running) {
             continue;
         }
 
@@ -901,6 +916,14 @@ void setup() {
 
     Serial.begin(115200);
     delay(300);
+
+    // Configure 30-second hardware Task Watchdog (auto-reboots ESP32-S3 on any radio/SPI hang)
+    esp_task_wdt_config_t twdt_cfg = {
+        .timeout_ms = 30000,
+        .idle_core_mask = 0,
+        .trigger_panic = true
+    };
+    esp_task_wdt_reconfigure(&twdt_cfg);
 
     pinMode(PIN_USER_LED, OUTPUT);
     digitalWrite(PIN_USER_LED, LOW);
