@@ -640,6 +640,70 @@
     }
   }
 
+  // Decode hex LoRa frame into human-readable ASCII / label (no raw hex clutter)
+  function decodePacketChars(hexStr) {
+    if (!hexStr || typeof hexStr !== 'string') return '—';
+    const clean = hexStr.replace(/[^0-9A-Fa-f]/g, '');
+    if (clean.length < 2) return '—';
+    const bytes = [];
+    for (let i = 0; i + 1 < clean.length; i += 2) {
+      bytes.push(parseInt(clean.substr(i, 2), 16));
+    }
+
+    function bytesToAscii(arr) {
+      let out = '';
+      for (let i = 0; i < arr.length; i++) {
+        const b = arr[i];
+        if (b === 0x1B) out += '[ESC]';
+        else if (b === 0x0D) out += '↵';
+        else if (b === 0x0A) out += ' ';
+        else if (b >= 32 && b <= 126) out += String.fromCharCode(b);
+        else out += '·';
+      }
+      return out.trim() || '(control bytes)';
+    }
+
+    // Standard Mawson MX frame: [0x4D 'M', 0x58 'X', node_id, pkt_type, seq_lo, seq_hi, flags, ...payload..., crc_lo, crc_hi]
+    if (bytes.length >= 9 && bytes[0] === 0x4D && bytes[1] === 0x58) {
+      const ptype = bytes[3];
+      const payload = bytes.slice(7, bytes.length - 2);
+      if (ptype === 0x01) {
+        return bytesToAscii(payload);
+      }
+      if (ptype === 0x02 && payload.length >= 4) {
+        const cmdNames = {
+          0x10: 'Set Stay Awake = ' + (payload[1] ? 'ON' : 'OFF'),
+          0x11: 'Switch SF -> SF' + payload[1],
+          0x12: 'Set Schedule ' + String(payload[1]).padStart(2, '0') + ':00 UTC (' + payload[2] + 'm)',
+          0x13: 'Status Poll',
+          0x14: 'Confirm SF',
+          0x15: 'Node Wi-Fi = ' + (payload[1] ? 'ON' : 'OFF'),
+          0x16: 'Sleep Now (' + payload[1] + 'm)',
+          0x17: 'Rehearsal ' + (payload[1] ? 'PASSED' : 'FAILED')
+        };
+        return cmdNames[payload[0]] || ('Control Cmd 0x' + payload[0].toString(16).toUpperCase());
+      }
+      if (ptype === 0x03 && payload.length >= 1) {
+        const ackNames = {
+          0x00: 'Heartbeat OK',
+          0x04: 'Ping / Wake Reply',
+          0x10: 'Stay Awake Confirmed',
+          0x11: 'SF Switch Confirmed',
+          0x12: 'Schedule Saved',
+          0x13: 'Status Reply',
+          0x15: 'Wi-Fi Mode Confirmed',
+          0x16: 'Sleep Command Accepted',
+          0xFE: 'Rehearsal Wake Notice',
+          0xFF: 'Entering Deep Sleep'
+        };
+        return ackNames[payload[0]] || 'Node ACK';
+      }
+      if (ptype === 0x04) return 'Ping / Wake Request';
+      if (ptype === 0x05) return 'Commissioning RSSI Beacon';
+    }
+    return bytesToAscii(bytes);
+  }
+
   // Render Packet Log Rows
   function renderPacketLog(packets) {
     elTxtPacketCount.textContent = packets.length + ' Packets';
@@ -653,6 +717,7 @@
         : (rawDir.toLowerCase() === 'err' ? 'err' : 'rx');
       const rssiStr = p.rssi !== undefined ? p.rssi.toFixed(1) + ' dBm' : '--';
       const snrStr = p.snr !== undefined ? (p.snr >= 0 ? '+' : '') + p.snr.toFixed(1) + ' dB' : '--';
+      const decodedText = decodePacketChars(p.hex || '');
 
       html += '<tr>' +
         '<td>' + escapeHtml(p.time || '--') + '</td>' +
@@ -661,7 +726,7 @@
         '<td>' + rssiStr + '</td>' +
         '<td>' + snrStr + '</td>' +
         '<td>' + escapeHtml(p.summary || '') + '</td>' +
-        '<td class="text-muted" title="' + escapeHtml(p.hex || '') + '">' + escapeHtml(p.hex || '') + '</td>' +
+        '<td class="text-muted" title="Raw hex: ' + escapeHtml(p.hex || '') + '">' + escapeHtml(decodedText) + '</td>' +
         '</tr>';
     }
     elTblPacketLog.innerHTML = html;
