@@ -867,7 +867,7 @@ class Mx921GatewayDaemon(object):
                     )
                 elif cmd_ack == CMD_ACK_COMMISSION_PONG:
                     summary = "COMM_PONG #%d: SF%d, RSSI %.1f dBm, SNR %.1f dB" % (
-                        seq, current_sf, rssi, snr
+                        seq, current_sf, float(rssi), float(snr)
                     )
                 elif cmd_ack == CMD_ACK_REHEARSAL_WAKE:
                     summary = "REHEARSAL_WAKE #%d: Node %d requesting Mawson MX921 INFO? check" % (seq, node_id)
