@@ -205,6 +205,11 @@ To eliminate the need for PuTTY or complex terminal setups during routine checks
 * **Mobile-Optimized Touch Grid:** Minimum 48px touch targets, iOS 16px font-protection against auto-zoom, and responsive layout for field tablets and smartphones.
 * **One-Click Diagnostic Quick Buttons:** Standalone buttons for `rmenu`, `Enter ⏎`, `ESC (Back)`, `Channel 1`, and `Read Configuration`.
 
+### Duinotech Gateway Web Dashboard Preview
+*Served directly from the Duinotech XC-4394 at `http://10.130.1.1/`, the dashboard displays Mount Henderson's live power/sleep state, 916.8 MHz RSSI/SNR, one-click controls (`STAY AWAKE`, `SF9/SF11`, `Wake Hendo Now`, `HENDO WIFI`, and `BEACONS`), interactive Spectra MX921 interrogation & serial console, daily UTC wake schedule, remote node telemetry, Virtual COM quick-connect commands, and a live human-readable LoRa packet stream.*
+
+![Duinotech Gateway Web Dashboard](docs/screenshots/duinotech_dashboard.png)
+
 ---
 
 ## 7. End-to-End Protocol, Packet Flow & Power Management Mechanics
@@ -283,6 +288,12 @@ To survey the ~13 km traverse from Mawson Station to Mount Henderson, align the 
 ### Quick Install on Android (Android 10+ / API 29+)
 * **On the phone:** Download [`android_commissioning/MawsonLoRaField.apk`](android_commissioning/MawsonLoRaField.apk), open it in the **Files** app, allow **Install unknown apps** when prompted, install, and grant **Precise Location** permission.
 * **Via USB (`adb`):** `adb install -r android_commissioning/MawsonLoRaField.apk`
+
+### Android Field Commissioning App Screenshots
+| 1. Live Dual-Direction RF & Offline GPS | 2. Traverse Survey & Yagi Alignment | 3. End-to-End Test, Sleep Rehearsal & Lock |
+| :---: | :---: | :---: |
+| ![Live RF and GPS](docs/screenshots/android_commissioning_1_rf_gps.png) | ![Traverse Survey and Yagi Alignment](docs/screenshots/android_commissioning_2_survey_yagi.png) | ![MX921 Test, Sleep Rehearsal and Production Lock](docs/screenshots/android_commissioning_3_test_prod.png) |
+| Displays live two-way RSSI/SNR, ping RTT, peak hold, hands-free audio tones, and offline GPS distance & true bearing back to Mawson Station. | Logs `OMNI` vs `YAGI` survey points to CSV & Google Earth KML, then guides 4-step (`Center → Left → Right → Lock`) Yagi antenna peaking. | Verifies live `Mawson ↔ Hendo ↔ MX921` relay, runs a 60s/10-min ~1 mA deep-sleep wake rehearsal, and locks daily 12:00 PM Mawson production mode. |
 
 For full architecture details, API endpoints, usage instructions, and source-build steps (`build_apk.sh`), see **[`android_commissioning/README.md`](android_commissioning/README.md)**.
 

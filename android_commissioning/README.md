@@ -46,6 +46,11 @@ flowchart LR
 
 ## 3. What the App Does (5-Stage Commissioning Workflow)
 
+| 1. Live RF & Offline GPS | 2. Stage 1 Survey & Stage 2 Yagi Tuner | 3. Stages 3–5 Test, Rehearsal & Lock |
+| :---: | :---: | :---: |
+| ![Live RF and GPS](../docs/screenshots/android_commissioning_1_rf_gps.png) | ![Traverse Survey and Yagi Alignment](../docs/screenshots/android_commissioning_2_survey_yagi.png) | ![MX921 Test, Sleep Rehearsal and Production Lock](../docs/screenshots/android_commissioning_3_test_prod.png) |
+| Live two-way RSSI/SNR, packet counters, peak hold, audio tones, and offline GPS bearing to Mawson. | Antenna-tagged CSV/KML traverse logging and guided 5-ping-averaged Yagi bracket alignment. | End-to-end MX921 `INFO?` relay check, ~1 mA deep-sleep auto-wake rehearsal, and production lock. |
+
 * **Live Dual-Direction RF & GPS Card (Top):**
   * Shows real-time `HENDO RX (from Mawson)` and `MAWSON RX (from Hendo)` RSSI/SNR, packet delivery percentage, RTT, and Peak Hold RSSI.
   * Includes **Send Ping**, **Auto-Ping 2s**, **Reset Peak & Counts**, **Audio Tone** (4-pitch DTMF beep scaling with signal strength so you can tune antennas hands-free without looking at the screen), and **Set Mawson Base GPS Here**.
