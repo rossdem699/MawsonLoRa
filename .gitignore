@@ -18,3 +18,7 @@ __pycache__/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Android intermediate build artifacts (keep prebuilt MawsonLoRaField.apk tracked)
+android_commissioning/build/
+*.idsig

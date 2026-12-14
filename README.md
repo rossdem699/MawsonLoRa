@@ -262,7 +262,29 @@ Beyond VHF repeater management, this wireless serial architecture serves as a ge
 
 ---
 
-## 10. What is Left to Do (Field Deployment Roadmap)
+## 10. Android Field Commissioning App (`android_commissioning/`)
+
+To survey the ~13 km traverse from Mawson Station to Mount Henderson, align the directional Yagi antenna, verify end-to-end MX921 relay traffic, and lock the node into production deep-sleep mode without needing a laptop in the field, the repository includes a standalone, 100% offline Android app: **[`android_commissioning/MawsonLoRaField.apk`](android_commissioning/MawsonLoRaField.apk)**.
+
+### What It Does & How It Works
+* **Direct Local Wi-Fi Control:** Connects directly to the Heltec ESP32-S3 commissioning SoftAP (`MawsonLoRa-Field`, password `mawson921`) at `http://192.168.4.1`, using Android's `ConnectivityManager.bindProcessToNetwork()` so local HTTP requests work reliably offline (even in Airplane Mode with Wi-Fi + GPS on).
+* **Live Dual-Direction RF & Offline GPS:** Polls `GET /api/status` every `750 ms` to display both `HENDO RX (from Mawson)` and `MAWSON RX (from Hendo)` RSSI/SNR, packet success rate, RTT, peak hold, optional hands-free RSSI audio tones, and offline GPS distance & true bearing back to Mawson Station.
+* **5-Stage Commissioning Workflow:**
+  1. **Traverse RF + GPS Survey:** Tags `OMNI 3dBi` vs `YAGI` measurements (manual or 5-second auto-log) and exports timestamped **CSV** and **Google Earth KML** logs.
+  2. **Guided 4-Step Yagi Alignment:** Averages 5 pings each at `Center`, `20° Left`, `20° Right`, and `Final Lock` to guide antenna aiming and verify U-bolt tightening.
+  3. **End-to-End Repeater Test (`POST /api/repeater_test`):** Triggers a live `Mawson ↔ Hendo ↔ MX921 INFO?` round-trip verification.
+  4. **Deep-Sleep & Auto-Wake Rehearsal (`POST /api/rehearsal`):** Runs a 60-second bench test or 10-minute field sleep rehearsal (`~1 mA`, Wi-Fi/MAX3232 off) and automatically reconnects on RTC wake to confirm pass/fail.
+  5. **Lock Production Mode (`POST /api/production`):** Permanently turns commissioning Wi-Fi off, locks the daily 12:00 PM Mawson Time (`07:00 UTC`) wake window, and puts Mount Henderson into deep sleep.
+
+### Quick Install on Android (Android 10+ / API 29+)
+* **On the phone:** Download [`android_commissioning/MawsonLoRaField.apk`](android_commissioning/MawsonLoRaField.apk), open it in the **Files** app, allow **Install unknown apps** when prompted, install, and grant **Precise Location** permission.
+* **Via USB (`adb`):** `adb install -r android_commissioning/MawsonLoRaField.apk`
+
+For full architecture details, API endpoints, usage instructions, and source-build steps (`build_apk.sh`), see **[`android_commissioning/README.md`](android_commissioning/README.md)**.
+
+---
+
+## 11. What is Left to Do (Field Deployment Roadmap)
 
 Bench testing at Mawson Station is **100% complete and verified**. The following tasks remain before and during deployment to Mount Henderson (~13 km SSE):
 
